@@ -31,9 +31,11 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -73,6 +75,9 @@ NOTE_WEB_URL = "https://www.yuque.com/dashboard/notes"
 NOTE_TIME_FIELDS = ("created_at", "updated_at")
 DIDA_WEB_URL = "https://www.dida365.com/"
 DIDA_TIME_MODES = ("completed_or_created", "completed", "created", "due")
+DIDA_SOURCES = ("cli", "mcp", "auto", "local")
+DIDA_DEFAULT_MCP_URL = "https://mcp.dida365.com"
+DIDA_API_PAGE_CAP = 200  # 滴答开放接口单次查询返回上限（完成/筛选接口均实测 200 条封顶）
 COREDATA_EPOCH_OFFSET = 978307200  # Apple CoreData CFAbsoluteTime (2001-01-01 UTC) → Unix 秒偏移
 
 PALETTE_CSS = """
@@ -143,6 +148,10 @@ DEFAULT_CONFIG = {
     "include_dida": True,
     "dida_db": "",
     "dida_time_mode": "completed_or_created",
+    "dida_source": "cli",
+    "dida_cli_bin": "",
+    "dida_mcp_url": DIDA_DEFAULT_MCP_URL,
+    "dida_token": "",
     "include_chats": True,
     "include_doubao": True,
     "include_workbuddy": True,
@@ -226,6 +235,9 @@ def load_config(args):
     cfg["include_dida"] = bool(cfg.get("include_dida", True))
     if (cfg.get("dida_time_mode") or "").strip() not in DIDA_TIME_MODES:
         cfg["dida_time_mode"] = "completed_or_created"
+    if (cfg.get("dida_source") or "cli").strip() not in DIDA_SOURCES:
+        cfg["dida_source"] = "cli"
+    cfg["dida_mcp_url"] = (cfg.get("dida_mcp_url") or DIDA_DEFAULT_MCP_URL).strip().rstrip("/") or DIDA_DEFAULT_MCP_URL
     cfg["include_chats"] = bool(cfg.get("include_chats", True))
     cfg["include_doubao"] = bool(cfg.get("include_doubao", True))
     cfg["include_workbuddy"] = bool(cfg.get("include_workbuddy", True))
@@ -268,11 +280,22 @@ def save_state(workdir, st):
 
 
 def _atomic_write_json(path, obj):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    prev_mode = None
+    if os.path.exists(path):
+        try:
+            prev_mode = os.stat(path).st_mode & 0o777
+        except Exception:
+            prev_mode = None
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write("\n")
+    try:
+        os.chmod(tmp, prev_mode if prev_mode is not None else 0o600)
+    except Exception:
+        pass
     os.replace(tmp, path)
 
 
@@ -631,6 +654,448 @@ def load_dida_records(db_path, time_mode="completed_or_created"):
             "_is_task": True,
         })
     return out
+
+
+
+
+# --------------------------------------------------------------------------
+# 滴答清单远程数据源：dida-cli 子命令（--json）与官方远程 MCP（Streamable HTTP JSON-RPC）
+# token 仅用于内存请求头，绝不打印、不落盘到公开文件。
+# --------------------------------------------------------------------------
+
+_DIDA_MCP_SESSION = {"key": None, "session_id": "", "initialized": False, "next_id": 1}
+_DIDA_PROJ_CACHE = {}
+
+
+def resolve_dida_source(cfg, args=None):
+    if args is not None and getattr(args, "dida_source", None):
+        return args.dida_source
+    s = (cfg.get("dida_source") or "cli").strip()
+    return s if s in DIDA_SOURCES else "cli"
+
+
+def _dida_token(cfg):
+    tok = (cfg.get("dida_token") or "").strip()
+    if tok:
+        return tok
+    tok = (os.environ.get("DIDA_TOKEN") or os.environ.get("DIDA_ACCESS_TOKEN") or "").strip()
+    if tok:
+        return tok
+    cj = os.path.join(os.path.expanduser("~"), ".config", "dida-cli", "config.json")
+    if os.path.isfile(cj):
+        try:
+            with open(cj, encoding="utf-8") as f:
+                return str((json.load(f) or {}).get("access_token") or "").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _require_dida_token(cfg):
+    tok = _dida_token(cfg)
+    if not tok:
+        raise RuntimeError("未找到滴答 access_token（请先运行 dida auth 登录或配置 API 口令于 ~/.config/dida-cli/config.json，或设置环境变量 DIDA_TOKEN）")
+    return tok
+
+
+def find_dida_cli(cfg, args=None):
+    raw = ""
+    if args is not None and getattr(args, "dida_cli_bin", None):
+        raw = args.dida_cli_bin.strip()
+    if not raw:
+        raw = (cfg.get("dida_cli_bin") or "").strip()
+    if raw:
+        ep = expand(raw)
+        return ep if (os.path.isfile(ep) and os.access(ep, os.X_OK)) else ""
+    for name in ("dida-cli", "dida"):
+        w = shutil.which(name)
+        if w:
+            return w
+    home = os.path.expanduser("~")
+    nvm_bins = sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin", "dida-cli")),
+                      key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    cands = nvm_bins + [
+        os.path.join(home, ".nvm", "current", "bin", "dida-cli"),
+        os.path.join(home, ".local", "bin", "dida-cli"),
+        "/usr/local/bin/dida-cli",
+        "/opt/homebrew/bin/dida-cli",
+    ]
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+def _dida_cli_env(bin_path):
+    env = dict(os.environ)
+    # 注意不能用 realpath：dida-cli 是软链，realpath 指向包目录 dist/，那里没有 node 可执行文件
+    bin_dir = os.path.dirname(os.path.abspath(bin_path))
+    env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def _run_dida_cli_json(cfg, bin_path, cli_args, timeout=60):
+    cmd = [bin_path] + list(cli_args) + ["--json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, env=_dida_cli_env(bin_path))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("dida-cli %s 超时（%ds）" % (" ".join(cli_args[:2]), timeout))
+    except Exception as e:
+        raise RuntimeError("dida-cli 启动失败：%s" % e)
+    out = (proc.stdout or b"").decode("utf-8", errors="replace")
+    err = (proc.stderr or b"").decode("utf-8", errors="replace")
+    out = re.sub(r"\x1b\[[0-9;]*m", "", out).strip()
+    if proc.returncode != 0:
+        tail = (err or out)[-240:].strip()
+        raise RuntimeError("dida-cli %s 退出码 %s：%s" % (" ".join(cli_args[:2]), proc.returncode, tail))
+    # 兼容命令输出前夹杂彩色 banner 的情况，从首个 JSON 起始符开始解析
+    starts = [i for i in (out.find("["), out.find("{")) if i >= 0]
+    if not starts:
+        raise RuntimeError("dida-cli %s 未输出 JSON" % " ".join(cli_args[:2]))
+    s = out[min(starts):]
+    try:
+        data = json.loads(s)
+    except Exception:
+        # 若尾部有额外提示行，尝试 raw_decode 解析首个完整 JSON 值
+        data, _ = json.JSONDecoder().raw_decode(s)
+    if not isinstance(data, list):
+        return []
+    return [x for x in data if isinstance(x, dict)]
+
+
+def _dida_iso_local(dt):
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _dida_local_tz_name():
+    tz_path = os.path.realpath("/etc/localtime")
+    if "zoneinfo/" in tz_path:
+        return tz_path.split("zoneinfo/", 1)[1]
+    return ""
+
+
+def _mcp_http_post(url, headers, payload, timeout=40):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    hdrs = dict(headers)
+    hdrs["Content-Type"] = "application/json"
+    # MCP 规范要求 Accept 同时包含 application/json 与 text/event-stream，否则服务器返回 406
+    hdrs["Accept"] = "application/json, text/event-stream"
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+        raw = resp.read().decode("utf-8", errors="replace")
+        ctype = resp.headers.get("Content-Type", "")
+    msgs = []
+    if "text/event-stream" in ctype or raw.lstrip().startswith(("event:", "data:")):
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                chunk = line[5:].strip()
+                if chunk:
+                    try:
+                        msgs.append(json.loads(chunk))
+                    except Exception:
+                        pass
+    elif raw.strip():
+        obj = json.loads(raw)
+        msgs = obj if isinstance(obj, list) else [obj]
+    return msgs, sid
+
+
+def _mcp_call_tool(cfg, tool_name, arguments, timeout=45):
+    tok = _require_dida_token(cfg)
+    url = (cfg.get("dida_mcp_url") or DIDA_DEFAULT_MCP_URL).strip().rstrip("/")
+    skey = (url, tok[-6:])
+    if _DIDA_MCP_SESSION["key"] != skey:
+        _DIDA_MCP_SESSION.update({"key": skey, "session_id": "", "initialized": False})
+    headers = {"Authorization": "Bearer %s" % tok}
+    if _DIDA_MCP_SESSION["session_id"]:
+        headers["Mcp-Session-Id"] = _DIDA_MCP_SESSION["session_id"]
+
+    if not _DIDA_MCP_SESSION["initialized"]:
+        init_params = {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "insight", "version": "1.0"}}
+        msgs, sid = _mcp_http_post(url, headers, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": init_params}, timeout=timeout)
+        if sid:
+            _DIDA_MCP_SESSION["session_id"] = sid
+            headers["Mcp-Session-Id"] = sid
+        for m in msgs:
+            if isinstance(m, dict) and m.get("error"):
+                raise RuntimeError("MCP initialize 失败：%s" % str(m["error"].get("message") or m["error"])[:200])
+        try:
+            _mcp_http_post(url, headers, {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, timeout=15)
+        except Exception:
+            pass
+        _DIDA_MCP_SESSION["initialized"] = True
+
+    _DIDA_MCP_SESSION["next_id"] += 1
+    rid = _DIDA_MCP_SESSION["next_id"]
+    params = {"name": tool_name, "arguments": arguments}
+    msgs, sid = _mcp_http_post(url, headers, {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": params}, timeout=timeout)
+    if sid:
+        _DIDA_MCP_SESSION["session_id"] = sid
+    result = None
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        if m.get("error"):
+            raise RuntimeError("MCP %s 报错：%s" % (tool_name, str(m["error"].get("message") or m["error"])[:200]))
+        if m.get("id") == rid or result is None:
+            result = m.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError("MCP %s 返回为空" % tool_name)
+    content = result.get("content") or []
+    if result.get("isError"):
+        err_txt = " ".join(str(b.get("text") or "") for b in content if isinstance(b, dict))[:200]
+        raise RuntimeError("MCP %s isError：%s" % (tool_name, err_txt))
+
+    sc = result.get("structuredContent")
+    if isinstance(sc, dict) and isinstance(sc.get("result"), list):
+        return [x for x in sc["result"] if isinstance(x, dict)]
+    if isinstance(sc, list):
+        return [x for x in sc if isinstance(x, dict)]
+
+    out = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "text":
+            t = (b.get("text") or "").strip()
+            if not t:
+                continue
+            try:
+                obj = json.loads(t)
+            except Exception:
+                continue
+            if isinstance(obj, list):
+                out.extend(x for x in obj if isinstance(x, dict))
+            elif isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def _dida_projects(cfg, backend, bin_path=""):
+    ckey = (backend, bin_path or (cfg.get("dida_mcp_url") or DIDA_DEFAULT_MCP_URL))
+    if ckey in _DIDA_PROJ_CACHE:
+        return _DIDA_PROJ_CACHE[ckey]
+    if backend == "cli":
+        plist = _run_dida_cli_json(cfg, bin_path, ["project", "list"])
+    else:
+        plist = _mcp_call_tool(cfg, "list_projects", {})
+    pmap = {}
+    for p in plist:
+        pid = str(p.get("id") or "")
+        if pid:
+            pmap[pid] = str(p.get("name") or "").strip()
+    _DIDA_PROJ_CACHE[ckey] = pmap
+    return pmap
+
+
+def _split_intervals_for_due(start_dt, end_dt, max_days=14):
+    """list_undone_tasks_by_date 最大查询区间 14 天，按 14 天切片。"""
+    cur = start_dt
+    step = timedelta(days=max_days)
+    while cur <= end_dt:
+        chunk_end = min(end_dt, cur + step - timedelta(seconds=1))
+        yield cur, chunk_end
+        cur = chunk_end + timedelta(seconds=1)
+
+
+def _bisect_capped(fetch_fn, start_dt, end_dt):
+    """按整段拉取一次；若返回条数达到接口 200 上限则二分日期区间直至每段不足上限，确保不截断。"""
+    items = fetch_fn(start_dt, end_dt)
+    span = int(end_dt.timestamp() - start_dt.timestamp())
+    if len(items) >= DIDA_API_PAGE_CAP and span > 3600:
+        mid_ts = int((start_dt.timestamp() + end_dt.timestamp()) // 2)
+        mid_dt = datetime.fromtimestamp(mid_ts)
+        left_end = datetime.fromtimestamp(mid_ts - 1)
+        return _bisect_capped(fetch_fn, start_dt, left_end) + _bisect_capped(fetch_fn, mid_dt, end_dt)
+    return items
+
+
+def _dida_completed_raw(cfg, backend, bin_path, start_dt, end_dt):
+    def _once(s, e):
+        if backend == "cli":
+            return _run_dida_cli_json(cfg, bin_path, [
+                "task", "completed", "--start-date", _dida_iso_local(s), "--end-date", _dida_iso_local(e)])
+        args = {"search": {"startDate": _dida_iso_local(s), "endDate": _dida_iso_local(e)}}
+        tz = _dida_local_tz_name()
+        if tz:
+            args["client_timezone"] = tz
+        return _mcp_call_tool(cfg, "list_completed_tasks_by_date", args, timeout=60)
+    return _bisect_capped(_once, start_dt, end_dt)
+
+
+def _dida_undone_due_raw(cfg, backend, bin_path, start_dt, end_dt):
+    out = []
+    for cs, ce in _split_intervals_for_due(start_dt, end_dt, 14):
+        def _once(s, e):
+            if backend == "cli":
+                return _run_dida_cli_json(cfg, bin_path, [
+                    "task", "filter", "--start-date", _dida_iso_local(s), "--end-date", _dida_iso_local(e), "--status", "0"])
+            args = {"search": {"startDate": _dida_iso_local(s), "endDate": _dida_iso_local(e)}}
+            tz = _dida_local_tz_name()
+            if tz:
+                args["client_timezone"] = tz
+            return _mcp_call_tool(cfg, "list_undone_tasks_by_date", args, timeout=45)
+        out.extend(_bisect_capped(_once, cs, ce))
+    return out
+
+
+def _dida_undone_pool_raw(cfg, backend, bin_path):
+    if backend == "cli":
+        return _run_dida_cli_json(cfg, bin_path, ["task", "filter", "--status", "0"])
+    return _mcp_call_tool(cfg, "filter_tasks", {"filter": {"status": [0]}}, timeout=45)
+
+
+def _task_iso_ts(s):
+    return _iso_to_ts(s)
+
+
+def _dida_task_to_record(t, pmap, at_ts, state_label, backend):
+    tid = str(t.get("id") or "")
+    title = re.sub(r"\s+", " ", str(t.get("title") or "")).strip()
+    if not title or not at_ts:
+        return None
+    proj = pmap.get(str(t.get("projectId") or ""), "") or "滴答清单"
+    tags = t.get("tags")
+    tag_str = ""
+    if isinstance(tags, list) and tags:
+        tag_str = " ".join("#" + str(x).strip().lstrip("#") for x in tags if str(x).strip())
+    note = re.sub(r"\s+", " ", str(t.get("content") or t.get("desc") or "")).strip()[:300]
+    items = t.get("items")
+    chk_str = ""
+    if isinstance(items, list) and items:
+        done_n = sum(1 for it in items if isinstance(it, dict) and it.get("status") == 1)
+        chk_str = "子任务：%d/%d 完成" % (done_n, len(items))
+    meta = "状态：%s" % state_label
+    if proj:
+        meta += "｜清单：%s" % proj
+    if tag_str:
+        meta += "｜标签：%s" % tag_str
+    if chk_str:
+        meta += "｜%s" % chk_str
+    ab = meta + ("｜备注：%s" % note if note else "")
+    return {
+        "id": "dida-%s" % (tid or hashlib_sha1_short(title + str(at_ts))),
+        "at": int(at_ts),
+        "t": title,
+        "ab": ab,
+        "au": proj,
+        "kind": "任务",
+        "u": DIDA_WEB_URL,
+        "_plat": "dida",
+        "_is_task": True,
+        "_src": "dida-%s" % backend,
+    }
+
+
+def _merge_dt_ranges(ranges):
+    if not ranges:
+        now = datetime.now().astimezone()
+        day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return [(day0 - timedelta(days=60), now + timedelta(days=1))]
+    norm = []
+    for s, e in ranges:
+        if s > e:
+            s, e = e, s
+        norm.append((s, e))
+    norm.sort(key=lambda x: x[0])
+    merged = [norm[0]]
+    for s, e in norm[1:]:
+        ps, pe = merged[-1]
+        if s.timestamp() <= pe.timestamp() + 2:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _in_ranges(ts, ranges):
+    return any(int(s.timestamp()) <= ts <= int(e.timestamp()) for s, e in ranges)
+
+
+def _fetch_dida_via_backend(cfg, backend, time_mode, ranges, args=None):
+    bin_path = find_dida_cli(cfg, args) if backend == "cli" else ""
+    if backend == "cli" and not bin_path:
+        raise RuntimeError("未找到 dida-cli 可执行文件（已搜索 PATH、~/.nvm/versions/node/*/bin/dida-cli、/usr/local/bin 等）")
+    pmap = _dida_projects(cfg, backend, bin_path)
+    merged_ranges = _merge_dt_ranges(ranges)
+    picked = {}
+
+    def _put(t, ts, label, prio):
+        rec = _dida_task_to_record(t, pmap, ts, label, backend)
+        if not rec:
+            return
+        key = rec["id"]
+        old = picked.get(key)
+        if old is None or prio > old[0]:
+            picked[key] = (prio, rec)
+
+    if time_mode in ("completed_or_created", "completed"):
+        for s, e in merged_ranges:
+            for t in _dida_completed_raw(cfg, backend, bin_path, s, e):
+                ts = _task_iso_ts(t.get("completedTime")) or _task_iso_ts(t.get("modifiedTime"))
+                _put(t, ts, "已完成", 3)
+    if time_mode == "completed_or_created" or time_mode == "created":
+        label = "待办（按创建时间）" if time_mode == "completed_or_created" else "新建/未完成任务"
+        pool = _dida_undone_pool_raw(cfg, backend, bin_path)
+        for t in pool:
+            cts = _task_iso_ts(t.get("createdTime"))
+            if cts and _in_ranges(cts, merged_ranges):
+                _put(t, cts, label, 2 if time_mode == "completed_or_created" else 3)
+        if pool:
+            log("提示：滴答未完成待办池单次接口返回上限 %d 条（本次返回 %d 条），按创建时间筛选的待办可能受该上限影响；已完成任务按区间查询无此限制。" % (
+                DIDA_API_PAGE_CAP, len(pool)))
+    elif time_mode == "due":
+        for s, e in merged_ranges:
+            for t in _dida_undone_due_raw(cfg, backend, bin_path, s, e):
+                ts = _task_iso_ts(t.get("dueDate")) or _task_iso_ts(t.get("startDate"))
+                if ts and _in_ranges(ts, [(s, e)]):
+                    _put(t, ts, "到期事项", 3)
+
+    out = [v[1] for v in picked.values()]
+    out.sort(key=lambda r: (r["at"], r["id"]))
+    return out
+
+
+def load_dida_remote_records(cfg, time_mode="completed_or_created", ranges=None, source=None, args=None):
+    """通过 dida-cli 或官方远程 MCP 拉取指定日期区间内的滴答任务；按模式自动降级，绝不因单个通道故障中断主流程。"""
+    src = source if source in DIDA_SOURCES else resolve_dida_source(cfg, args)
+    if src == "local":
+        db_path = resolve_dida_db(cfg, args)
+        if os.path.isfile(db_path):
+            return load_dida_records(db_path, time_mode)
+        log("提示：dida_source=local 但未找到滴答本地数据库 %s，本次跳过滴答数据源。" % db_path)
+        return []
+
+    if src == "cli":
+        chain = ["cli", "mcp"]
+    elif src == "mcp":
+        chain = ["mcp", "cli"]
+    else:  # auto：先纯 HTTP MCP（无需拉起 node，更快），再 dida-cli
+        chain = ["mcp", "cli"]
+
+    last_err = ""
+    for backend in chain:
+        try:
+            recs = _fetch_dida_via_backend(cfg, backend, time_mode, ranges, args)
+            src_label = "dida-cli" if backend == "cli" else "官方 MCP"
+            log("滴答清单：已通过 %s 读取 %d 条任务（口径 %s）。" % (src_label, len(recs), time_mode))
+            return recs
+        except Exception as e:
+            last_err = str(e)
+            next_backend = chain[chain.index(backend) + 1] if chain.index(backend) + 1 < len(chain) else "local"
+            next_label = "本地 SQLite 兜底" if next_backend == "local" else ("dida-cli" if next_backend == "cli" else "官方 MCP")
+            log("提示：滴答 %s 通道读取失败（%s），改用%s。" % ("dida-cli" if backend == "cli" else "官方 MCP", last_err[:200], next_label))
+
+    db_path = resolve_dida_db(cfg, args)
+    if os.path.isfile(db_path):
+        recs = load_dida_records(db_path, time_mode)
+        log("滴答清单：已通过本地 SQLite 兜底读取 %d 条任务（如需纯接口数据请检查 dida-cli 登录与 token）。" % len(recs))
+        return recs
+    log("提示：滴答清单所有数据源均不可用（%s），本次跳过滴答来源。" % last_err[:200])
+    return []
 
 
 def hashlib_sha1_short(s):
@@ -1078,10 +1543,10 @@ def build_ops(cfg, args=None):
     ntf = cfg.get("notes_time_field") or "created_at"
 
     inc_dida = should_include_dida(cfg, args)
-    dida_db = resolve_dida_db(cfg, args)
     dida_mode = cfg.get("dida_time_mode") or "completed_or_created"
     if args is not None and getattr(args, "dida_time_mode", None):
         dida_mode = args.dida_time_mode
+    dida_source = resolve_dida_source(cfg, args)
 
     inc_chats = should_include_chats(cfg, args)
     inc_doubao = inc_chats and bool(cfg.get("include_doubao", True)) and not getattr(args, "no_doubao", False)
@@ -1092,8 +1557,9 @@ def build_ops(cfg, args=None):
 
     cache = {}
 
-    def _combined(_wd):
-        if "merged" not in cache:
+    def _combined(_wd, dida_ranges=None):
+        ckey = (tuple((int(s.timestamp()), int(e.timestamp())) for s, e in dida_ranges) if dida_ranges else None)
+        if cache.get("merged_key") != ckey or "merged" not in cache:
             merged = list(load_merged_records(cfg["data_dir"]))
             if inc_notes:
                 if os.path.isfile(notes_db):
@@ -1101,10 +1567,7 @@ def build_ops(cfg, args=None):
                 else:
                     log("提示：已开启笔记数据源（include_notes=true），但未找到 notea 数据库文件 %s；本次跳过该来源（可用 --notes-db 指定路径或 --no-notes 关闭提示）。" % notes_db)
             if inc_dida:
-                if os.path.isfile(dida_db):
-                    merged.extend(load_dida_records(dida_db, dida_mode))
-                else:
-                    log("提示：已开启滴答数据源（include_dida=true），但未找到滴答本地数据库 %s（可用 --dida-db 指定路径或 --no-dida 关闭）。" % dida_db)
+                merged.extend(load_dida_remote_records(cfg, time_mode=dida_mode, ranges=dida_ranges, source=dida_source, args=args))
             if inc_doubao:
                 if os.path.isdir(doubao_dir):
                     merged.extend(load_doubao_records(doubao_dir))
@@ -1116,6 +1579,7 @@ def build_ops(cfg, args=None):
                 else:
                     log("提示：已开启 WorkBuddy 数据源，但未找到目录 %s（可用 --workbuddy-dir 指定或 --no-workbuddy 关闭）。" % wb_dir)
             cache["merged"] = merged
+            cache["merged_key"] = ckey
         return list(cache["merged"])
 
     plat_order = list(PLATFORM_ORDER)
@@ -1346,11 +1810,25 @@ def cmd_status(args):
 
     # 滴答清单数据源概况
     inc_dida = bool(cfg.get("include_dida", True))
+    dsrc = resolve_dida_source(cfg)
     dida_db = resolve_dida_db(cfg)
     dmode = cfg.get("dida_time_mode") or "completed_or_created"
-    log("\n滴答清单数据源（include_dida=%s，dida_time_mode=%s）：" % ("true" if inc_dida else "false", dmode))
-    log("  - 本地数据库：%s（%s）" % (dida_db, "存在" if os.path.isfile(dida_db) else "未找到"))
-    if os.path.isfile(dida_db):
+    cli_bin = find_dida_cli(cfg)
+    tok_ok = bool(_dida_token(cfg))
+    log("\n滴答清单数据源（include_dida=%s，dida_source=%s，dida_time_mode=%s）：" % ("true" if inc_dida else "false", dsrc, dmode))
+    log("  - dida-cli：%s ｜ token：%s" % (cli_bin or "未找到（可 config --dida-cli 指定）", "已就绪（~/.config/dida-cli/config.json 或环境变量）" if tok_ok else "未找到"))
+    log("  - 官方 MCP：%s" % (cfg.get("dida_mcp_url") or DIDA_DEFAULT_MCP_URL))
+    log("  - 本地 SQLite 兜底库：%s（%s）" % (dida_db, "存在" if os.path.isfile(dida_db) else "未找到"))
+    if inc_dida and tok_ok and dsrc != "local":
+        now_dt = datetime.now().astimezone()
+        s30 = (now_dt - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+        e30 = now_dt.replace(hour=23, minute=59, second=59, microsecond=0)
+        try:
+            c_recs = _fetch_dida_via_backend(cfg, "cli" if dsrc in ("cli",) else "mcp", "completed", [(s30, e30)], None)
+            log("  - 近 30 天已完成任务：%d 条（实际使用 %s 通道）" % (len(c_recs), (c_recs[0].get("_src") if c_recs else "远程接口").replace("dida-", "")))
+        except Exception as e:
+            log("  - 接口实测连接提示：%s" % e)
+    elif os.path.isfile(dida_db):
         try:
             cdb = sqlite3.connect(Path(dida_db).as_uri() + "?mode=ro", uri=True, timeout=5)
             try:
@@ -1408,8 +1886,9 @@ def _print_config_summary(cfg):
         cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at"))
     log("  notes_db（笔记数据库）：%s%s" % (
         resolve_notes_db(cfg), "" if os.path.isfile(resolve_notes_db(cfg)) else "（文件不存在）"))
-    log("  滴答清单：include_dida=%s ｜ dida_time_mode=%s ｜ 库=%s" % (
-        cfg.get("include_dida", True), cfg.get("dida_time_mode") or "completed_or_created", resolve_dida_db(cfg)))
+    log("  滴答清单：include_dida=%s ｜ dida_source=%s ｜ dida_time_mode=%s ｜ cli=%s ｜ mcp=%s ｜ 兜底库=%s" % (
+        cfg.get("include_dida", True), resolve_dida_source(cfg), cfg.get("dida_time_mode") or "completed_or_created",
+        find_dida_cli(cfg) or "未找到", cfg.get("dida_mcp_url") or DIDA_DEFAULT_MCP_URL, resolve_dida_db(cfg)))
     log("  AI 对话：include_chats=%s（豆包=%s，WorkBuddy=%s）" % (
         cfg.get("include_chats", True), cfg.get("include_doubao", True), cfg.get("include_workbuddy", True)))
     log("  豆包快照目录：%s" % resolve_doubao_dir(cfg))
@@ -1520,6 +1999,21 @@ def cmd_config(args):
             return 1
         raw["dida_time_mode"] = dm
         changed.append("dida_time_mode=%s" % dm)
+    if getattr(args, "set_dida_source", None):
+        ds = args.set_dida_source.strip()
+        if ds not in DIDA_SOURCES:
+            log("dida_source 只支持：%s" % " / ".join(DIDA_SOURCES))
+            return 1
+        raw["dida_source"] = ds
+        changed.append("dida_source=%s" % ds)
+    if getattr(args, "set_dida_cli_bin", None) is not None:
+        v = args.set_dida_cli_bin.strip()
+        raw["dida_cli_bin"] = expand(v) if v else ""
+        changed.append("dida_cli_bin=%s" % (raw["dida_cli_bin"] or "（自动查找）"))
+    if getattr(args, "set_dida_mcp_url", None) is not None:
+        v = args.set_dida_mcp_url.strip().rstrip("/")
+        raw["dida_mcp_url"] = v or DIDA_DEFAULT_MCP_URL
+        changed.append("dida_mcp_url=%s" % raw["dida_mcp_url"])
 
     if changed:
         _atomic_write_json(cfg_path, raw)
@@ -1650,8 +2144,9 @@ def _menu_extra_sources(cfg):
         log("  4. 单独开关豆包对话（include_doubao）")
         log("  5. 单独开关 WorkBuddy 对话（include_workbuddy）")
         log("  6. 导入豆包对话 JSON 到本地快照目录（import-chats）")
+        log("  7. 切换滴答读取方式 dida_source（cli 默认dida-cli优先 / mcp 官方MCP优先 / auto 自动 / local 本地库）")
         log("  0. 返回配置菜单")
-        c = _ask("请选择 [0-6]: ", "0")
+        c = _ask("请选择 [0-7]: ", "0")
         if c is None or c == "0":
             return
         if c == "1":
@@ -1670,6 +2165,10 @@ def _menu_extra_sources(cfg):
             p = _ask("输入豆包对话 JSON 文件路径（取消输入 cancel）：")
             if p and p.lower() != "cancel":
                 main(["import-chats", p])
+        elif c == "7":
+            ds = _ask("输入读取方式（%s，当前 %s）：" % ("/".join(DIDA_SOURCES), resolve_dida_source(cfg)))
+            if ds:
+                main(["config", "--dida-source", ds])
         else:
             log("无效选项。")
         try:
@@ -1933,7 +2432,11 @@ def build_parser():
     dg = ins.add_mutually_exclusive_group()
     dg.add_argument("--with-dida", action="store_true", dest="with_dida", default=False, help="本次强制纳入滴答清单任务")
     dg.add_argument("--no-dida", action="store_true", dest="no_dida", default=False, help="本次不纳入滴答清单任务")
-    ins.add_argument("--dida-db", default=None, metavar="路径", help="单次指定滴答本地 CoreData 数据库文件路径")
+    ins.add_argument("--dida-db", default=None, metavar="路径", help="单次指定本地兜底滴答 CoreData 数据库路径（--dida-source local 或远程失败兜底时使用）")
+    ins.add_argument("--dida-source", choices=DIDA_SOURCES, default=None,
+                     help="单次指定滴答读取方式：cli（默认，dida-cli 优先回退 MCP）/ mcp（官方 MCP 优先）/ auto / local（本地 SQLite）")
+    ins.add_argument("--dida-cli", dest="dida_cli_bin", default=None, metavar="路径",
+                     help="单次指定 dida-cli 可执行文件路径（默认自动查找）")
     ins.add_argument("--dida-time-mode", choices=DIDA_TIME_MODES, default=None,
                      help="滴答任务归期口径：completed_or_created（默认，已完成按完成时间、未完成按创建时间）/ completed / created / due")
     cg = ins.add_mutually_exclusive_group()
@@ -1966,6 +2469,12 @@ def build_parser():
                    help="笔记按哪个时间归入洞察周期：created_at（创建时间，默认，与收藏时间口径一致）或 updated_at（最后更新时间）")
     c.add_argument("--include-dida", metavar="true|false", default=None, help="设置默认是否纳入滴答清单任务")
     c.add_argument("--dida-db", dest="set_dida_db", metavar="路径", default=None, help="设置滴答本地数据库文件路径（传 \"\" 恢复默认）")
+    c.add_argument("--dida-source", dest="set_dida_source", metavar="cli|mcp|auto|local", default=None,
+                   help="设置滴答读取方式：cli（默认）/ mcp / auto / local")
+    c.add_argument("--dida-cli", dest="set_dida_cli_bin", metavar="路径", default=None,
+                   help="设置 dida-cli 可执行文件路径（传 \"\" 恢复自动查找）")
+    c.add_argument("--dida-mcp-url", dest="set_dida_mcp_url", metavar="URL", default=None,
+                   help="设置滴答官方 MCP 地址（默认 %s）" % DIDA_DEFAULT_MCP_URL)
     c.add_argument("--dida-time-mode", metavar="completed_or_created|completed|created|due", default=None,
                    help="设置滴答任务归入周期的时间口径（默认 completed_or_created）")
     c.add_argument("--include-chats", metavar="true|false", default=None, help="设置默认是否纳入 AI 对话记录（豆包 + WorkBuddy）")

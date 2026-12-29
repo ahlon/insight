@@ -1341,7 +1341,7 @@ _STOP_WORDS = {
 }
 
 
-_KW_META_RE = re.compile(r"状态：待办（按创建时间）|状态：已完成|我的提问：|AI回答要点：|提问：|AI回答：|项目：[^｜|\n]{0,40}")
+_KW_META_RE = re.compile(r"状态：[^｜|\n]{1,24}(?:｜|$)|我的提问：|AI回答要点：|提问：|AI回答：|项目：[^｜|\n]{0,40}")
 
 
 def _kw_text(text):
@@ -2173,9 +2173,44 @@ def _insight_doc_title(kind, pk):
     return period_doc_title(kind, pk)
 
 
-def _collect_period_groups(ops, workdir, kind):
+def _dida_ranges_for_args(args, kind):
+    """计算本次分析需要拉取的滴答日期区间：目标周期区间 + 上一周期基线区间 + 近期默认兜底区间。"""
+    ranges = []
+    out_dir = getattr(args, "out", None) or os.path.join(tempfile.gettempdir(), "insight_out")
+    explicit = bool(getattr(args, "period", None))
+    pks = []
+    if args is not None:
+        try:
+            pks = [pk for _k, pk in _resolve_targets(args, kind, explicit, {}, out_dir) or []]
+        except Exception:
+            pks = []
+    today_d = datetime.now().date()
+    if not pks:
+        pks = [period_key_from_date(kind, today_d)]
+    for pk in pks:
+        for cand in (pk, prev_period_key(kind, pk)):
+            try:
+                s_d, e_d = period_bounds(kind, cand)
+                ranges.append((datetime(s_d.year, s_d.month, s_d.day, 0, 0, 0),
+                               datetime(e_d.year, e_d.month, e_d.day, 23, 59, 59)))
+            except Exception:
+                pass
+    # 默认非显式目标从最新收藏周期解析，补一个最近 14 天窗口确保默认日报/周报能拉到最新任务
+    t0 = today_d - timedelta(days=14)
+    ranges.append((datetime(t0.year, t0.month, t0.day, 0, 0, 0),
+                   datetime(today_d.year, today_d.month, today_d.day, 23, 59, 59)))
+    return ranges
+
+
+def _collect_period_groups(ops, workdir, kind, args=None):
     by_period = defaultdict(list)
-    for r in ops["load_merged_records"](workdir):
+    loader = ops["load_merged_records"]
+    ranges = _dida_ranges_for_args(args, kind) if args is not None else None
+    try:
+        merged = loader(workdir, dida_ranges=ranges)
+    except TypeError:
+        merged = loader(workdir)
+    for r in merged:
         at = r.get("at")
         if not at:
             continue
@@ -2463,7 +2498,7 @@ def cmd_insights(args, cfg, ops):
         _log(doctor_report(cfg, ops))
         return 0
 
-    by_period = _collect_period_groups(ops, workdir, p_kind)
+    by_period = _collect_period_groups(ops, workdir, p_kind, args)
 
     try:
         target_pairs = _resolve_targets(args, p_kind, explicit_period, by_period, out_dir)

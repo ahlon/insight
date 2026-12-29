@@ -6,7 +6,7 @@
 
 1. **外部收藏**：今日头条、知乎、小红书、B站（本地 JSON 数据文件）；
 2. **个人笔记**：`notea`（语雀小记）本地 SQLite 数据库（只读）；
-3. **滴答清单任务**：Mac 滴答清单客户端本地 CoreData SQLite 数据库（只读），区分已完成与待办任务；
+3. **滴答清单任务**：通过 `dida-cli`（命令行 `--json` 输出）或滴答官方远程 MCP（`https://mcp.dida365.com`）实时读取云端任务（直连云端无需等客户端同步），区分已完成与待办任务；同时保留本地 CoreData SQLite 只读兜底；
 4. **AI 对话记录（豆包）**：本地按日快照目录 `<workdir>/data/doubao/YYYY-MM-DD.json`，通过 `insight import-chats` 导入或刷新；
 5. **AI 对话记录（WorkBuddy）**：本地 `~/.workbuddy/projects/*/*.jsonl` 原始会话日志（只读，自动增量索引缓存）。
 
@@ -108,31 +108,46 @@ insight config --notes-db /path/to/notea.db          # 持久设置数据库路�
 
 ### 滴答清单任务数据源（可选，默认开启）
 
-把你在**同一时间周期内完成或创建的滴答清单任务**与收藏、笔记一起纳入洞察，用来观察「看过的信息有没有真正转化为行动」：
+把你在**同一时间周期内完成或创建的滴答清单任务**与收藏、笔记一起纳入洞察，用来观察「看过的信息有没有真正转化为行动」。默认**直连滴答云端接口**（不依赖 Mac 客户端本地同步，手机/电脑完成的最新任务都能立即读到）：
 
-- **数据文件**：只读读取 Mac 滴答清单客户端的本地 CoreData SQLite 数据库（默认路径 `~/Library/Group Containers/75TY9UT8AY.com.TickTick.task.mac/OSXCoreDataObjC.storedata`），以 `sqlite3.connect(..., uri=True)` 的 `mode=ro` 打开，绝不修改数据库。
-- **路径解析顺序**：命令行 `--dida-db` > 配置文件 `dida_db` > 上述默认路径。若数据库不存在（如未安装 Mac 客户端），打印提示并自动跳过，不影响其他来源。
-- **读取字段**：任务表 `ZTTTASK` 的标题 `ZTITLE`、备注 `ZCONTENT`（空则回退 `ZDEZCRIPTION`）、标签 `ZSTRINGOFTAGS`、完成状态与时间戳，并通过 `ZTTPROJECT.ZENTITYID` 关联出所属清单名称（`ZNAME`）；已删除任务（`ZDELETIONSTATUS != 0`）与已归档隐藏任务（`ZSTATUS = -1`）自动排除。CoreData 时间戳（2001-01-01 起算秒数）自动加偏移换算为 Unix 秒，按本地时区归期。
+- **三种读取通道（`dida_source`）**：
+
+| `dida_source` 取值 | 读取方式与顺序 |
+| --- | --- |
+| `cli`（默认） | 优先调用 **`dida-cli`** 子命令（`task completed --json`、`project list --json`、`task filter --status 0 --json`）→ 失败自动改用**官方远程 MCP** → 再失败回退**本地 CoreData SQLite** |
+| `mcp` | 优先直连**官方远程 MCP**（纯 Python 标准库 HTTP 调用 `https://mcp.dida365.com`，无需启动 Node 子进程）→ 失败回退 `dida-cli` → 再回退本地 SQLite |
+| `auto` | 按 MCP → `dida-cli` → 本地 SQLite 的顺序自动尝试最快可用通道 |
+| `local` | 完全离线模式：只读读取本地 CoreData SQLite（`mode=ro`，绝不修改数据库），不发起任何网络请求 |
+
+- **凭证来源（两通道共用）**：自动读取 `dida-cli` 登录后写入的 `~/.config/dida-cli/config.json` 中的 `access_token`；也可通过环境变量 `DIDA_TOKEN`（或 `DIDA_ACCESS_TOKEN`）传入，或在 `config.json` 配置 `dida_token`（建议仅放私有本地配置，勿提交公开仓库）。token 仅在内存中作为请求头发送，绝不打印日志。若尚未登录，可运行 `dida auth` 走 OAuth 登录，或在滴答网页版「头像 → 设置 → 账户与安全 → API 口令」获取口令写入配置。`dida-cli` 可通过 `npm install -g @suibiji/dida-cli` 安装。
+- **`dida-cli` 自动定位**：依次检查 `--dida-cli` / `dida_cli_bin` 指定路径、`PATH` 中的 `dida-cli` / `dida`、nvm 安装目录 `~/.nvm/versions/node/*/bin/dida-cli` 以及 `/usr/local/bin`、`/opt/homebrew/bin` 等常见位置。调用子进程时自动把该 `bin` 目录（含同版本的 `node`）前置到子进程 `PATH`，即使你的 shell 默认 PATH 没配 nvm 也能正常运行。
+- **MCP 调用细节**：走标准 Streamable HTTP JSON-RPC（自动携带 `Accept: application/json, text/event-stream` 与 `Authorization: Bearer`），解析 `structuredContent.result`（缺失时兼容逐个 text block 解析），支持会话保持与超时控制。
+- **按目标周期 + 基线区间拉取与防截断**：每次分析只拉「目标周期区间 + 上一周期基线区间」（另含近期兜底窗口），月报只拉当月+上月、周报只拉本周+上周，查历史日期 `--date 2025-xx-xx` 也能准确取数。滴答完成列表接口单次上限为 **200 条**，工具会先整段查询，一旦达到 200 条自动**二分日期区间递归细分**直到每段少于 200 条，全年分析也不会漏数；`list_undone_tasks_by_date` 按其最大 14 天跨度自动切片。API 返回的 UTC 时间戳（如 `...+0000`）会先换算成 Unix 秒再按本地时区归日，凌晨 0–8 点完成的任务不会错算到前一天。
 - **时间口径 `dida_time_mode`**（每个任务最多归入一个周期，避免重复统计）：
 
-| 取值 | 归属规则 |
+| 取值 | 归属规则与说明 |
 | --- | --- |
-| `completed_or_created`（默认） | 已完成任务按完成时间归入周期（标注 `状态：已完成`），未完成任务按创建时间归入周期（标注 `状态：待办（按创建时间）`） |
-| `completed` | 只统计已完成任务，按完成时间归期 |
-| `created` | 只统计新建任务，按创建时间归期 |
-| `due` | 按任务设定的开始/到期时间归期（未设日期的任务不计入） |
+| `completed_or_created`（默认） | 已完成任务按完成时间归入周期（精确按完成时间查询），未完成任务在待办池内按创建时间归入周期 |
+| `completed` | 只统计已完成任务，按完成时间归期（**接口区间查询最完整、不受待办池条数上限影响，推荐重度任务用户使用**） |
+| `created` | 只统计新建任务，按创建时间归期（取自当前未完成任务池） |
+| `due` | 未完成事项按到期/开始时间归期（调用到期区间接口查询，按 14 天切片） |
 
-- **统计与报告呈现**：在「渠道构成」中作为独立渠道 **`滴答`** 统计，在「内容类型」中作为 **`任务`** 统计；AI 提示词会区分已完成与待办任务，关注「收藏/对话/笔记中的想法是否在滴答里落地」。若本地库最近几天条数偏少，通常是 Mac 滴答客户端尚未后台同步，打开一次 Mac 滴答清单 App 即可刷新本地库。
+  > 接口限制说明：未完成待办列表接口单次最多返回 **200 条**，因此 `completed_or_created` / `created` 中「按创建时间筛待办」受待办池 200 条上限约束（运行时会有提示）；「已完成」部分使用专门的完成时间区间接口，无此截断问题。
+- **本地 SQLite 兜底（`dida_source=local` 或远程全失败时）**：路径解析顺序为 `--dida-db` > `dida_db` > 默认路径 `~/Library/Group Containers/75TY9UT8AY.com.TickTick.task.mac/OSXCoreDataObjC.storedata`，以只读方式打开；若数据库不存在或所有通道均不可用，仅打印提示并跳过滴答来源，不影响其他来源生成。
+- **统计与报告呈现**：在「渠道构成」中作为独立渠道 **`滴答`** 统计，在「内容类型」中作为 **`任务`** 统计；记录包含清单名称、完成/待办状态、标签、子任务完成进度（如 `子任务：2/2 完成`）和备注摘要。AI 提示词会区分已完成与待办任务，关注「收藏/对话/笔记中的想法是否在滴答里落地」。
 
 ```bash
-insight --weekly --prev --dida-time-mode completed   # 上周洞察只看已完成的滴答任务
-insight --monthly --dida-time-mode due               # 本月按任务到期时间归期
-insight --monthly --no-dida                          # 本次关闭滴答来源
-insight config --include-dida false                  # 持久关闭滴答来源（true 重新开启）
-insight config --dida-time-mode completed_or_created # 持久设置时间口径
-insight config --dida-db /path/to/storedata          # 持久指定本地库路径（传 "" 恢复默认）
+insight --weekly --prev --dida-time-mode completed    # 上周洞察只看已完成的滴答任务（接口精确按完成时间查）
+insight --date 2026-12-13 --dida-source mcp           # 指定历史某日，直接走官方 MCP 拉取当天任务
+insight --date 2026-12-13 --dida-source cli           # 单次指定走 dida-cli（失败自动回退 MCP）
+insight --monthly --dida-time-mode due                # 本月按任务到期时间归期
+insight --monthly --no-dida                           # 本次关闭滴答来源
+insight config --dida-source cli                      # 持久设置读取方式（cli / mcp / auto / local）
+insight config --dida-cli /path/to/dida-cli           # 持久指定 dida-cli 路径（传 "" 恢复自动查找）
+insight config --include-dida false                   # 持久关闭滴答来源（true 重新开启）
+insight config --dida-time-mode completed_or_created  # 持久设置时间口径
+insight config --dida-db /path/to/storedata           # 持久指定本地兜底库路径（传 "" 恢复默认）
 ```
-
 ### AI 对话记录数据源：豆包与 WorkBuddy（可选，默认开启）
 
 把你与 AI 的对话也纳入同一周期洞察：提示词会明确区分 **「我的提问」**（反映你真实关心的问题与意图）与 **「AI 回答要点」**（反映 AI 给你的思路与结论），避免把 AI 生成内容误判成你本人的观点。两类对话都按 **「会话 × 本地自然日」** 聚合成 1 条片段记录（`at` 取当日最后一条消息时间），在「渠道构成」中分别作为 **`豆包`**、**`WorkBuddy`** 统计，在「内容类型」中均作为 **`对话`** 统计。
@@ -162,7 +177,7 @@ insight config --include-doubao false                          # 单独持久关
 insight config --doubao-dir /path/to/doubao_snapshots          # 持久指定豆包快照目录（传 "" 恢复默认）
 ```
 
-`insight status` 会同时显示收藏、笔记、滴答、豆包快照与 WorkBuddy 的路径、库内总条数 / 片段数及时间覆盖范围。
+`insight status` 会同时显示收藏、笔记、滴答、豆包快照与 WorkBuddy 的路径与覆盖范围；其中滴答展示 `dida_source`、`dida-cli` 路径、token 是否就绪、MCP 地址、本地兜底库路径，并在接口模式下实测近 30 天已完成任务条数。
 
 ---
 
@@ -220,7 +235,9 @@ insight --daily --from 2026-12-01 --to 2026-12-07  # 按日批量生成
 | `--with-notes` / `--no-notes` | 单次强制纳入 / 不纳入语雀小记笔记（覆盖 `include_notes` 配置） |
 | `--notes-db` | 单次指定 `notea` 的 SQLite 数据库文件路径（默认自动定位 `~/.notea/data/notea.db`） |
 | `--with-dida` / `--no-dida` | 单次强制纳入 / 不纳入滴答清单任务（覆盖 `include_dida` 配置） |
-| `--dida-db` | 单次指定滴答本地 SQLite 数据库文件路径 |
+| `--dida-source` | 单次指定滴答读取方式：`cli`（默认 dida-cli 优先回退 MCP）/ `mcp` / `auto` / `local` |
+| `--dida-cli` | 单次指定 `dida-cli` 可执行文件路径 |
+| `--dida-db` | 单次指定本地兜底滴答 SQLite 数据库文件路径（`--dida-source local` 或兜底时使用） |
 | `--dida-time-mode` | 单次指定滴答时间口径：`completed_or_created` / `completed` / `created` / `due` |
 | `--with-chats` / `--no-chats` | 单次强制纳入 / 不纳入全部 AI 对话来源（豆包 + WorkBuddy） |
 | `--no-doubao` / `--no-workbuddy` | 单独关闭豆包对话快照 / WorkBuddy 对话日志（无对应 `--with-*`，可用配置或 `--with-chats`） |
@@ -260,7 +277,7 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 9. 只上传本地已生成的洞察（--upload-only）
 10. 预检本期与上传计划（--dry-run，不调模型、不写线上）
 11. 查看数据源与同步状态（status）
-12. 模型通道与同步配置（子菜单 8 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置、系统通知设置）
+12. 模型通道与同步配置（子菜单 8 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置（含 dida_source 读取方式切换）、系统通知设置）
 13. 导入豆包对话 JSON 到本地快照目录
 0. 退出
 ```
@@ -435,6 +452,9 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
   "notes_db": "",
   "notes_time_field": "created_at",
   "include_dida": true,
+  "dida_source": "cli",
+  "dida_cli_bin": "",
+  "dida_mcp_url": "https://mcp.dida365.com",
   "dida_db": "",
   "dida_time_mode": "completed_or_created",
   "include_chats": true,
@@ -482,8 +502,12 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
 | `include_notes` | `true` | 是否默认把同一周期的语雀小记笔记与收藏一起分析（命令行 `--with-notes` / `--no-notes` 单次覆盖） |
 | `notes_db` | `""` | `notea` 的 SQLite 数据库文件路径，空字符串时自动按 `NOTEA_HOME` → `~/.notea/data/notea.db` 查找 |
 | `notes_time_field` | `"created_at"` | 笔记归入周期的时间字段：`created_at`（创建时间）或 `updated_at`（最后更新时间） |
-| `include_dida` | `true` | 是否默认纳入滴答清单本地任务（`--with-dida` / `--no-dida` 单次覆盖） |
-| `dida_db` | `""` | 滴答本地 SQLite 路径，空字符串默认取 `~/Library/Group Containers/75TY9UT8AY.com.TickTick.task.mac/OSXCoreDataObjC.storedata` |
+| `include_dida` | `true` | 是否默认纳入滴答清单任务（`--with-dida` / `--no-dida` 单次覆盖） |
+| `dida_source` | `"cli"` | 滴答读取方式：`cli`（dida-cli 优先，回退 MCP）/ `mcp`（官方 MCP 优先）/ `auto` / `local`（纯本地 SQLite） |
+| `dida_cli_bin` | `""` | `dida-cli` 可执行路径，空字符串自动查找 PATH 与 `~/.nvm/versions/node/*/bin/` 等位置 |
+| `dida_mcp_url` | `"https://mcp.dida365.com"` | 滴答官方 MCP 地址（MCP 与 CLI 共用 `~/.config/dida-cli/config.json` 或 `DIDA_TOKEN` 的 token） |
+| `dida_token` | `""` | 可选的滴答 API token 覆盖值（建议留空走默认配置或环境变量 `DIDA_TOKEN`） |
+| `dida_db` | `""` | 本地兜底滴答 SQLite 路径，空字符串默认取 `~/Library/Group Containers/75TY9UT8AY.com.TickTick.task.mac/OSXCoreDataObjC.storedata` |
 | `dida_time_mode` | `"completed_or_created"` | 滴答归期口径：`completed_or_created` / `completed` / `created` / `due` |
 | `include_chats` | `true` | AI 对话来源总开关（`--with-chats` / `--no-chats` 单次覆盖） |
 | `include_doubao` / `include_workbuddy` | `true` / `true` | 在总开关开启时，分别控制是否纳入豆包快照与 WorkBuddy 对话（可用 `--no-doubao` / `--no-workbuddy` 单次关闭） |
@@ -511,6 +535,7 @@ insight config --include-notes true               # 默认纳入语雀小记笔�
 insight config --notes-time-field created_at      # 按笔记创建时间归入周期（或 updated_at）
 insight config --notes-db /path/to/notea.db       # 指定笔记数据库路径
 insight config --include-dida true                # 默认纳入滴答清单任务
+insight config --dida-source cli                  # 滴答读取方式：cli（默认）/ mcp / auto / local
 insight config --dida-time-mode completed         # 滴答只按完成时间归期（completed_or_created / completed / created / due）
 insight config --include-chats true               # 默认纳入 AI 对话来源
 insight config --include-doubao true              # 纳入豆包对话快照
@@ -525,7 +550,7 @@ insight config --test-notify                     # 发送一条测试系统通�
 ## 常见问题与定时任务
 
 **1. 运行提示「未在数据源目录找到收藏或笔记数据」或某新来源当天为 0 条**
-运行 `insight status` 查看当前 `data_dir` 以及各来源路径与条数是否命中。收藏 JSON 可以用 `insight config --data-dir /你的数据目录` 持久指定。滴答与对话都严格按**同一周期**归期：若本地滴答库今天新建/完成任务为 0（例如 Mac 滴答客户端未同步今天的手机操作），当天报告里滴答渠道就是 0 条，可打开一次 Mac 滴答 App 刷新，或改用周/月粒度观察。豆包对话需先通过 `insight import-chats` 导入快照才会被读取；WorkBuddy 对话直接从 `~/.workbuddy` 读取。所有来源缺失或目录不存在都只会降级跳过，不会报错中断。
+运行 `insight status` 查看当前 `data_dir` 以及各来源路径与条数是否命中。收藏 JSON 可以用 `insight config --data-dir /你的数据目录` 持久指定。滴答与对话都严格按**同一周期**归期：默认走 `dida-cli` / MCP 云端接口实时读取，若某周期完成的任务确实为 0（例如当天尚未勾选完成任何任务），当天滴答渠道就是 0 条，可改用周/月粒度或 `--dida-time-mode completed_or_created` 观察新建待办；若接口拉取失败，运行时会打印原因并自动依次回退另一接口通道与本地 SQLite。豆包对话需先通过 `insight import-chats` 导入快照才会被读取；WorkBuddy 对话直接从 `~/.workbuddy` 读取。所有来源缺失或目录不存在都只会降级跳过，不会报错中断。
 
 **2. 只想生成本地文件，不碰线上知识库**
 单次加 `--no-upload`；或用 `--local`（离线版本来就不自动传）；或全局执行 `insight config --auto-upload false`。
