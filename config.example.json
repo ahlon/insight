@@ -1,0 +1,32 @@
+{
+  "workdir": "",
+  "data_dir": "",
+  "ai": {
+    "provider": "codex-cli",
+    "auto_upload": true,
+    "preset": "",
+    "base_url": "",
+    "model": "",
+    "api_key_env": "",
+    "timeout": 240,
+    "batch_size": 250,
+    "max_items": 1500,
+    "workers": 3,
+    "temperature": 0.3
+  },
+  "sync": {
+    "target": "yuque"
+  },
+  "targets": {
+    "yuque": {
+      "namespace": "",
+      "repo": "",
+      "token": "",
+      "interval": 3.0,
+      "insights_namespace": "",
+      "insights_repo": "",
+      "insights_dir_title": "",
+      "insights_layout": "year_month"
+    }
+  }
+}
