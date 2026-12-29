@@ -12,6 +12,8 @@
   "include_workbuddy": true,
   "doubao_dir": "",
   "workbuddy_dir": "",
+  "notify_on_complete": true,
+  "notify_sound": "Glass",
   "ai": {
     "provider": "codex-cli",
     "auto_upload": true,

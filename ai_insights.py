@@ -2494,7 +2494,10 @@ def cmd_insights(args, cfg, ops):
 
     # ---- 只上传模式 ----
     if upload_only:
-        return _do_upload(ops, cfg, args, target_pairs, out_dir)
+        urc = _do_upload(ops, cfg, args, target_pairs, out_dir)
+        args._run_summary = {"only_upload": True, "dry_run": dry_run, "upload_attempted": not dry_run,
+                             "upload_rc": urc, "periods_count": len(target_pairs)}
+        return urc
 
     # ---- 解析模型客户端 ----
     client, err, mode_kind = resolve_ai_client(args, cfg)
@@ -2532,12 +2535,17 @@ def cmd_insights(args, cfg, ops):
             _log("")
             urc = _do_upload(ops, cfg, args, target_pairs, out_dir)
             if urc != 0:
+                args._run_summary = {"dry_run": True, "upload_attempted": False, "upload_rc": urc, "titles": []}
                 return urc
+        args._run_summary = {"dry_run": True, "upload_attempted": False, "upload_rc": None, "titles": []}
         return 0
 
     # ---- 逐周期生成 ----
     processed = []
     exit_rc = 0
+    run_summary = {"dry_run": False, "only_upload": False, "titles": [], "items": 0, "paths": [],
+                   "failed_periods": 0, "upload_attempted": False, "upload_rc": None,
+                   "mode": "local" if getattr(args, "local", False) else "ai"}
     for kind, pk in target_pairs:
         items = by_period[pk]
         entries = _entries_for_period(pk, items, ops, kind)
@@ -2562,6 +2570,7 @@ def cmd_insights(args, cfg, ops):
             if err:
                 _log("生成失败：%s" % err)
                 exit_rc = 3
+                run_summary["failed_periods"] += 1
                 continue
             if not meta.get("from_cache"):
                 _log("AI 洞察生成完成（耗时 %s，覆盖 %d/%d 条）。" % (_fmt_duration(meta["elapsed"]), meta["analyzed"], meta["total"]))
@@ -2572,6 +2581,7 @@ def cmd_insights(args, cfg, ops):
         fmt = (getattr(args, "format", None) or "both").lower()
         os.makedirs(out_dir, exist_ok=True)
         title = _insight_doc_title(kind, pk)
+        md_path = html_path = None
         if fmt in ("both", "md"):
             md_path = os.path.join(out_dir, title + ".md")
             with open(md_path, "w", encoding="utf-8") as f:
@@ -2583,18 +2593,26 @@ def cmd_insights(args, cfg, ops):
                 f.write(render_insight_html(pk, result, meta, stats, prev_stats, ops, kind=kind))
             _log("✓ 已写出 %s" % html_path)
         processed.append((kind, pk))
+        run_summary["titles"].append(title)
+        run_summary["items"] += int(meta.get("analyzed") or len(items))
+        run_summary["paths"].extend(p for p in (md_path, html_path) if p and os.path.isfile(p))
+        if meta.get("failed_batches"):
+            run_summary["failed_periods"] += 1
 
     # ---- 上传知识库 ----
     if do_upload and processed:
+        run_summary["upload_attempted"] = not dry_run
         tag = "自动上传" if (auto_upload_active and not explicit_upload) else "手动指定上传"
         _log("\n=== %s：同步本次生成的 %d 篇洞察到知识库对应目录 ===" % (tag, len(processed)))
         if dry_run:
             _log("（--dry-run 模式：上传仅做预演）")
         urc = _do_upload(ops, cfg, args, processed, out_dir)
+        run_summary["upload_rc"] = urc
         if urc != 0:
             _log("提示：本地洞察文件已生成保留，仅上传环节未完全成功；排查后可运行 `insight --upload-only` 加对应粒度/日期参数补传。")
             exit_rc = urc
 
+    args._run_summary = run_summary
     return exit_rc
 
 

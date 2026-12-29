@@ -26,10 +26,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
+import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -145,6 +148,8 @@ DEFAULT_CONFIG = {
     "include_workbuddy": True,
     "doubao_dir": "",
     "workbuddy_dir": "",
+    "notify_on_complete": True,
+    "notify_sound": "Glass",
     "ai": dict(AI_DEFAULT_CONFIG),
     "sync": {"target": "yuque"},
     "targets": default_target_configs(),
@@ -224,6 +229,8 @@ def load_config(args):
     cfg["include_chats"] = bool(cfg.get("include_chats", True))
     cfg["include_doubao"] = bool(cfg.get("include_doubao", True))
     cfg["include_workbuddy"] = bool(cfg.get("include_workbuddy", True))
+    cfg["notify_on_complete"] = bool(cfg.get("notify_on_complete", True))
+    cfg["notify_sound"] = str(cfg.get("notify_sound", "Glass") or "")
 
     raw_target = (getattr(args, "target", None) or (cfg.get("sync") or {}).get("target") or "yuque")
     try:
@@ -1138,14 +1145,142 @@ def build_ops(cfg, args=None):
 # 子命令实现
 # ==========================================================================
 
+def send_system_notification(title, body, subtitle="", sound="Glass", open_target=""):
+    """发送桌面系统通知，返回实际使用的后端名称（失败返回 ""，绝不抛异常）。
+
+    优先级：
+    1. macOS 上已安装 terminal-notifier：支持点击通知横幅直接打开 open_target 指定的报告文件；
+    2. macOS 自带 osascript（零外部依赖）：标准系统通知横幅与提示音；
+    3. Linux 上有 notify-send 时使用 notify-send。
+    """
+    title = str(title or "insight")[:80]
+    body = str(body or "")[:220]
+    subtitle = str(subtitle or "")[:80]
+    try:
+        if sys.platform == "darwin":
+            tn = shutil.which("terminal-notifier")
+            if tn:
+                cmd = [tn, "-title", title, "-message", body]
+                if subtitle:
+                    cmd += ["-subtitle", subtitle]
+                if sound:
+                    cmd += ["-sound", str(sound)]
+                if open_target:
+                    url = Path(open_target).as_uri() if os.path.isfile(open_target) else str(open_target)
+                    cmd += ["-open", url]
+                r = subprocess.run(cmd, capture_output=True, timeout=15)
+                if r.returncode == 0:
+                    return "terminal-notifier"
+            def _q(s):
+                return str(s).replace("\\", "\\\\").replace('"', '\\"')
+            script = 'display notification "%s" with title "%s"' % (_q(body), _q(title))
+            if subtitle:
+                script += ' subtitle "%s"' % _q(subtitle)
+            if sound:
+                script += ' sound name "%s"' % _q(sound)
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
+            return "osascript" if r.returncode == 0 else ""
+        elif sys.platform.startswith("linux"):
+            ns = shutil.which("notify-send")
+            if ns:
+                r = subprocess.run([ns, title, body], capture_output=True, timeout=10)
+                return "notify-send" if r.returncode == 0 else ""
+    except Exception:
+        pass
+    return ""
+
+
+def _fmt_dur_short(sec):
+    sec = max(0, int(round(sec)))
+    if sec < 60:
+        return "%d秒" % sec
+    if sec < 3600:
+        return "%d分%02d秒" % (sec // 60, sec % 60)
+    return "%d小时%02d分" % (sec // 3600, (sec % 3600) // 60)
+
+
+def _should_notify(args, cfg):
+    n = getattr(args, "notify_opt", None)
+    if n is not None:
+        return bool(n)
+    return bool(cfg.get("notify_on_complete", True))
+
+
+def _notify_run_result(args, cfg, rc, elapsed):
+    summary = getattr(args, "_run_summary", None) or {}
+    sound = cfg.get("notify_sound", "Glass")
+    html_paths = [p for p in (summary.get("paths") or []) if p.lower().endswith(".html") and os.path.isfile(p)]
+    first_html = html_paths[0] if html_paths else ""
+
+    if rc == 0:
+        if summary.get("only_upload"):
+            title = "✅ insight 上传完成"
+            body = "已将 %d 篇本地洞察同步到知识库，用时 %s" % (summary.get("periods_count", 0), _fmt_dur_short(elapsed))
+            subtitle = "仅上传模式"
+            open_target = ""
+        elif summary.get("titles"):
+            titles = summary["titles"]
+            title = "✅ insight 洞察已生成" if not summary.get("failed_periods") else "⚠️ insight 部分周期生成失败"
+            label = titles[0] if len(titles) == 1 else ("%s 等 %d 篇" % (titles[0], len(titles)))
+            body = "%s，共分析 %d 条记录，用时 %s" % (label, summary.get("items", 0), _fmt_dur_short(elapsed))
+            if summary.get("upload_attempted"):
+                body += "；已同步知识库" if summary.get("upload_rc") == 0 else "；本地已保存，上传未完成"
+            else:
+                body += "；已保存到本地"
+            subtitle = "AI 模型生成" if summary.get("mode") != "local" else "本地离线生成"
+            open_target = first_html
+        else:
+            title = "✅ insight 任务完成"
+            body = "任务执行完毕，用时 %s" % _fmt_dur_short(elapsed)
+            subtitle = "insight"
+            open_target = first_html
+        backend = send_system_notification(title, body, subtitle=subtitle, sound=sound, open_target=open_target)
+        if backend:
+            tip = "已发送系统通知提醒"
+            if backend == "terminal-notifier" and open_target:
+                tip += "（点击通知横幅可直接打开报告 HTML）"
+            log("%s（单次关闭：--no-notify；默认关闭：insight config --notify false）" % tip)
+    else:
+        if summary.get("upload_rc") not in (None, 0):
+            reason = "本地报告已生成保留，但上传知识库未成功（上传退出码 %s）" % summary.get("upload_rc")
+        elif summary.get("failed_periods"):
+            reason = "%d 个周期生成失败，其余 %d 个已保存本地（退出码 %s）" % (
+                summary.get("failed_periods"), len(summary.get("titles") or []), rc)
+        else:
+            reason = "任务结束返回退出码 %s（可能指定区间无数据、模型未就绪或参数有误），详见终端日志" % rc
+        backend = send_system_notification("⚠️ insight 任务未完全成功", "%s，用时 %s" % (reason, _fmt_dur_short(elapsed)),
+                                           subtitle="异常提醒", sound="Basso")
+        if backend:
+            log("已发送失败提醒系统通知。")
+
+    if getattr(args, "open_report", False) and first_html:
+        try:
+            webbrowser.open(Path(first_html).as_uri())
+        except Exception:
+            pass
+
+
 def cmd_run(args):
+    t0 = time.time()
     try:
         cfg = load_config(args)
     except SystemExit as e:
         log(str(e))
         return 1
     ops = build_ops(cfg, args)
-    return int(_core_cmd_insights(args, cfg, ops) or 0)
+    try:
+        rc = int(_core_cmd_insights(args, cfg, ops) or 0)
+    except KeyboardInterrupt:
+        raise
+    except Exception as e:
+        if not getattr(args, "dry_run", False) and _should_notify(args, cfg):
+            send_system_notification("⚠️ insight 任务异常中断",
+                                     "运行出现异常：%s（已耗时 %s，详见终端日志）" % (str(e)[:100], _fmt_dur_short(time.time() - t0)),
+                                     subtitle="异常结束", sound="Basso")
+        raise
+    if not getattr(args, "dry_run", False) and _should_notify(args, cfg):
+        _notify_run_result(args, cfg, rc, time.time() - t0)
+    return rc
 
 
 def cmd_doctor(args):
@@ -1280,6 +1415,8 @@ def _print_config_summary(cfg):
     log("  豆包快照目录：%s" % resolve_doubao_dir(cfg))
     log("  WorkBuddy 目录：%s" % resolve_workbuddy_dir(cfg))
     log("  workdir（输出与状态目录）：%s" % cfg["workdir"])
+    log("  系统通知：notify_on_complete=%s ｜ 提示音 notify_sound=%s（留空表示静音）" % (
+        cfg.get("notify_on_complete", True), cfg.get("notify_sound") or "（静音）"))
     log("  ai.provider（模型通道）：%s" % aicfg.get("provider"))
     log("  ai.model（指定模型，留空用默认）：%s" % (aicfg.get("model") or "（默认）"))
     log("  ai.auto_upload（生成后自动上传）：%s" % aicfg.get("auto_upload", True))
@@ -1355,6 +1492,17 @@ def cmd_config(args):
                 return 1
             raw[key] = bv
             changed.append("%s=%s" % (key, "true" if bv else "false"))
+    if getattr(args, "cfg_notify", None) is not None:
+        try:
+            nv = _parse_bool_str(args.cfg_notify)
+        except ValueError as e:
+            log(str(e))
+            return 1
+        raw["notify_on_complete"] = nv
+        changed.append("notify_on_complete=%s" % ("true" if nv else "false"))
+    if getattr(args, "notify_sound", None) is not None:
+        raw["notify_sound"] = args.notify_sound.strip()
+        changed.append("notify_sound=%s" % (raw["notify_sound"] or "（静音）"))
     for attr, key, empty_hint in (
         ("set_dida_db", "dida_db", "（默认自动定位 TickTick 本地库）"),
         ("set_doubao_dir", "doubao_dir", "（默认 <workdir>/data/doubao）"),
@@ -1382,6 +1530,10 @@ def cmd_config(args):
     except SystemExit as e:
         log(str(e))
         return 1
+    if getattr(args, "test_notify", False):
+        b = send_system_notification("insight 测试通知", "这是一条测试通知，收到说明桌面提醒已正常工作。",
+                                     subtitle="通知测试", sound=cfg.get("notify_sound") or "Glass")
+        log("测试通知发送结果：%s" % ("成功（后端 %s）" % b if b else "未成功（请检查 macOS 系统设置中的通知权限或专注模式）"))
     _print_config_summary(cfg)
 
     if getattr(args, "check", False):
@@ -1526,6 +1678,36 @@ def _menu_extra_sources(cfg):
             pass
 
 
+def _menu_notifications(cfg):
+    while True:
+        log("\n【系统通知设置】")
+        log("  当前：完成后通知=%s ｜ 提示音=%s" % (
+            "开启" if cfg.get("notify_on_complete", True) else "关闭", cfg.get("notify_sound") or "（静音）"))
+        log("  1. 开关任务完成后的系统通知（notify_on_complete）")
+        log("  2. 修改提示音（Glass / Ping / Submarine 等，留空输入 none 表示静音）")
+        log("  3. 立即发送一条测试通知")
+        log("  0. 返回配置菜单")
+        c = _ask("请选择 [0-3]: ", "0")
+        if c is None or c == "0":
+            return
+        if c == "1":
+            main(["config", "--notify", "false" if cfg.get("notify_on_complete", True) else "true"])
+        elif c == "2":
+            s = _ask("提示音名称（Glass/Ping/Submarine；输入 none 静音，留空取消）：")
+            if s:
+                main(["config", "--notify-sound", "" if s.lower() == "none" else s])
+        elif c == "3":
+            b = send_system_notification("insight 测试通知", "这是一条测试通知，收到说明桌面提醒已正常工作。",
+                                         subtitle="通知测试", sound=cfg.get("notify_sound") or "Glass")
+            log("测试通知发送结果：%s" % ("成功（后端 %s）" % b if b else "未成功（请检查系统通知权限）"))
+        else:
+            log("无效选项。")
+        try:
+            cfg = load_config(NS_FOR_REPL)
+        except SystemExit:
+            pass
+
+
 def _menu_config(cfg):
     while True:
         log("\n【模型与同步配置】")
@@ -1536,8 +1718,9 @@ def _menu_config(cfg):
         log("  5. 修改默认收藏数据源目录（data_dir）")
         log("  6. 设置语雀小记（笔记）数据源（开关 / 时间字段 / 库路径）")
         log("  7. 设置滴答清单与 AI 对话数据源（开关 / 时间口径 / 导入豆包 JSON）")
+        log("  8. 设置任务完成后的系统通知（开关 / 提示音 / 测试通知）")
         log("  0. 返回主菜单")
-        c = _ask("请选择 [0-7]: ", "0")
+        c = _ask("请选择 [0-8]: ", "0")
         if c is None or c == "0":
             return
         if c == "1":
@@ -1563,6 +1746,8 @@ def _menu_config(cfg):
             _menu_notes(cfg)
         elif c == "7":
             _menu_extra_sources(cfg)
+        elif c == "8":
+            _menu_notifications(cfg)
         else:
             log("无效选项。")
         try:
@@ -1758,6 +1943,11 @@ def build_parser():
     ins.add_argument("--no-workbuddy", action="store_true", dest="no_workbuddy", default=False, help="本次不纳入 WorkBuddy 对话")
     ins.add_argument("--doubao-dir", default=None, metavar="目录", help="单次指定豆包对话快照目录（YYYY-MM-DD.json）")
     ins.add_argument("--workbuddy-dir", default=None, metavar="目录", help="单次指定 WorkBuddy 根目录（含 projects/ 与 workbuddy.db）")
+    ng_notify = ins.add_mutually_exclusive_group()
+    ng_notify.add_argument("--notify", action="store_true", dest="notify_opt", default=None, help="本次任务结束后强制发送系统通知")
+    ng_notify.add_argument("--no-notify", action="store_false", dest="notify_opt", help="本次任务结束后不发送系统通知")
+    ins.add_argument("--open", action="store_true", dest="open_report", default=False,
+                     help="任务完成后自动用浏览器打开第一篇生成的 HTML 报告")
     ins.set_defaults(func=cmd_run)
 
     c = sub.add_parser("config", help="查看或修改配置（模型通道、自动上传开关、数据源目录）及连通性检查")
@@ -1783,6 +1973,11 @@ def build_parser():
     c.add_argument("--include-workbuddy", metavar="true|false", default=None, help="设置默认是否纳入 WorkBuddy 对话")
     c.add_argument("--doubao-dir", dest="set_doubao_dir", metavar="目录", default=None, help="设置豆包对话快照目录（传 \"\" 恢复默认 <workdir>/data/doubao）")
     c.add_argument("--workbuddy-dir", dest="set_workbuddy_dir", metavar="目录", default=None, help="设置 WorkBuddy 根目录（传 \"\" 恢复默认 ~/.workbuddy）")
+    c.add_argument("--notify", dest="cfg_notify", metavar="true|false", default=None,
+                   help="设置任务完成后是否发送桌面系统通知（true / false），写入 config.json")
+    c.add_argument("--notify-sound", dest="notify_sound", metavar="提示音", default=None,
+                   help="设置通知提示音名称（macOS 常用 Glass / Ping / Submarine，传 \"\" 关闭提示音），写入 config.json")
+    c.add_argument("--test-notify", action="store_true", help="立即发送一条测试系统通知，验证通知权限与提示音")
     c.add_argument("--check", action="store_true", help="检查当前知识库目标接口连通性（语雀读取目录树测试）")
     c.set_defaults(func=cmd_config)
 

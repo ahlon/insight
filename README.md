@@ -27,6 +27,7 @@
 - [快速开始与命令参数](#快速开始与命令参数)
 - [交互式菜单](#交互式菜单)
 - [AI 模型通道与切换](#ai-模型通道与切换)
+- [任务完成后的系统通知](#任务完成后的系统通知)
 - [知识库同步规则（语雀）](#知识库同步规则语雀)
 - [配置文件说明](#配置文件说明)
 - [常见问题与定时任务](#常见问题与定时任务)
@@ -173,7 +174,7 @@ insight config --doubao-dir /path/to/doubao_snapshots          # 持久指定豆
 | --- | --- |
 | `insight`（无参数） | 在终端中进入交互式菜单 |
 | `insight --daily ...` / `insight run --daily ...` | 生成洞察。`run` 可省略，直接以 `-` 开头的参数会自动按 `run` 处理 |
-| `insight config` | 查看或修改配置（模型通道、自动上传开关、各数据源开关与目录），`--check` 测试知识库连通性 |
+| `insight config` | 查看或修改配置（模型通道、自动上传开关、各数据源开关与目录、完成通知开关与提示音），`--check` 测试知识库连通性，`--test-notify` 发送一条测试系统通知 |
 | `insight import-chats <路径...>` | 导入豆包对话 JSON（原始会话消息或按日快照）到本地豆包快照目录，`--doubao-dir` 指定目标目录 |
 | `insight doctor` | 自检所有 AI 模型通道（Codex CLI 登录态、CodeBuddy CLI 版本、环境变量 Key、Ollama 在线状态）与当前 provider 解析结果 |
 | `insight status`（别名 `sources` / `info`） | 查看收藏、笔记、滴答、豆包、WorkBuddy 各数据源条数与日期覆盖范围，以及本地报告和知识库引用登记数 |
@@ -224,6 +225,8 @@ insight --daily --from 2026-12-01 --to 2026-12-07  # 按日批量生成
 | `--with-chats` / `--no-chats` | 单次强制纳入 / 不纳入全部 AI 对话来源（豆包 + WorkBuddy） |
 | `--no-doubao` / `--no-workbuddy` | 单独关闭豆包对话快照 / WorkBuddy 对话日志（无对应 `--with-*`，可用配置或 `--with-chats`） |
 | `--doubao-dir` / `--workbuddy-dir` | 单次指定豆包快照目录 / WorkBuddy 数据目录 |
+| `--notify` / `--no-notify` | 单次强制发送 / 不发送任务完成后的桌面系统通知（覆盖 `notify_on_complete` 配置；`--dry-run` 始终不发通知） |
+| `--open` | 任务完成后自动用默认浏览器打开第一篇生成的 HTML 报告（默认只发通知、不自动开浏览器） |
 | `--config` / `--workdir` | 指定配置文件路径 / 输出与状态文件工作目录 |
 
 **标题与文件名规范：**
@@ -257,7 +260,7 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 9. 只上传本地已生成的洞察（--upload-only）
 10. 预检本期与上传计划（--dry-run，不调模型、不写线上）
 11. 查看数据源与同步状态（status）
-12. 模型通道与同步配置（子菜单 7 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置）
+12. 模型通道与同步配置（子菜单 8 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置、系统通知设置）
 13. 导入豆包对话 JSON 到本地快照目录
 0. 退出
 ```
@@ -297,6 +300,32 @@ insight config --ai-provider codebuddy
 ```
 
 API Key 可写入项目目录 `.env`（参见 `.env.example`）或导出为环境变量；也可以在 `config.json` 的 `ai.api_key_env` 指定自定义环境变量名。`_read_dotenv` 只读取 `<workdir>/.env`，不会污染全局环境变量。
+
+---
+
+## 任务完成后的系统通知
+
+生成洞察（尤其是调用模型一次要跑几分钟的长任务）时，不需要守在终端前。每次生成或上传任务结束后，工具会自动发送一条**桌面系统通知**：
+
+- **成功提醒**：标题 `✅ insight 洞察已生成`，正文写明生成的文档标题（多篇时显示 `xxx 等 N 篇`）、分析条数、总耗时，以及是「已同步知识库」还是「已保存到本地」；若用 `--upload-only` 补传，也会发「上传完成」通知。
+- **失败 / 部分失败提醒**：标题带 `⚠️`（如模型生成失败、无数据或上传失败，或运行中抛出异常中断），提示音自动换成醒目的 `Basso`，正文给出原因与退出码。主动按 `Ctrl+C` 取消不会发打扰通知。
+- **点击直达报告**：在 macOS 上若检测到已安装 `terminal-notifier`，通知横幅可**点击直接打开生成的 HTML 报告**；未安装时自动回退到系统自带的 `osascript` 发送标准通知（零第三方依赖）。Linux 下若有 `notify-send` 也可发系统通知。
+- **`--dry-run` 预检不弹通知**。想顺手自动打开浏览器看报告，加 `--open` 参数即可。
+
+```bash
+insight config --test-notify                    # 立即发一条测试通知，验证权限与提示音
+insight config --notify false                   # 持久关闭完成通知（true 重新开启）
+insight config --notify-sound Glass             # 更换提示音（macOS 内置：Glass / Ping / Submarine / Hero 等）
+insight config --notify-sound ""                # 设为静音（只弹横幅、不出声）
+insight --daily --date today --no-notify        # 单次不发送通知（--notify 为单次强制发送）
+insight --daily --date today --open             # 完成后除了发通知，再自动打开浏览器
+```
+
+也可以在裸敲 `insight` 的交互菜单里进入 **「12. 模型与同步配置」→「8. 设置任务完成后的系统通知」** 进行开关、修改提示音与测试通知。后台定时任务（cron / launchd）跑完时也会尝试发通知；通知发送失败不会影响报告本身的生成与保存。
+
+> **macOS 通知权限提示**：第一次收到通知后，系统可能会在「系统设置 → 通知」里为 `terminal-notifier`（或 `Script Editor`）创建一项设置。如果终端提示已发送但你没看到横幅，请检查：
+> 1. 「系统设置 → 通知」中对应应用的通知样式设为「横幅」或「提醒」，并勾选「播放声音」；
+> 2. 当前是否开启了「专注模式 / 勿扰模式」（专注模式下通知默认静默收进通知中心，不会弹出横幅）。
 
 ---
 
@@ -413,6 +442,8 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
   "include_workbuddy": true,
   "doubao_dir": "",
   "workbuddy_dir": "",
+  "notify_on_complete": true,
+  "notify_sound": "Glass",
   "ai": {
     "provider": "codex-cli",
     "auto_upload": true,
@@ -458,6 +489,8 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
 | `include_doubao` / `include_workbuddy` | `true` / `true` | 在总开关开启时，分别控制是否纳入豆包快照与 WorkBuddy 对话（可用 `--no-doubao` / `--no-workbuddy` 单次关闭） |
 | `doubao_dir` | `""` | 豆包按日快照目录，空字符串默认 `<workdir>/data/doubao` |
 | `workbuddy_dir` | `""` | WorkBuddy 数据根目录，空字符串默认 `~/.workbuddy`（索引缓存在 `<workdir>/data/workbuddy_index.json`） |
+| `notify_on_complete` | `true` | 任务完成后是否发送桌面系统通知（`--notify` / `--no-notify` 单次覆盖，`--dry-run` 不发） |
+| `notify_sound` | `"Glass"` | 系统通知提示音名称（macOS 内置音效如 Glass / Ping / Submarine），设为空字符串 `""` 表示静音 |
 | `ai.provider` | `"codex-cli"` | 默认模型通道 |
 | `ai.auto_upload` | `true` | 正式 AI 洞察生成后是否自动上传（遵守 `--local` 与自定义 `--out` 安全边界） |
 | `ai.preset` / `ai.base_url` / `ai.model` | `""` | OpenAI 兼容接口预设、自定义接口地址、模型 ID（`model` 对 Codex/CodeBuddy 通道同样可用于指定模型） |
@@ -483,6 +516,8 @@ insight config --include-chats true               # 默认纳入 AI 对话来源
 insight config --include-doubao true              # 纳入豆包对话快照
 insight config --include-workbuddy true           # 纳入 WorkBuddy 对话日志
 insight config --doubao-dir /path/to/snapshots    # 指定豆包快照目录
+insight config --notify true                     # 默认在任务完成后发送系统通知
+insight config --test-notify                     # 发送一条测试系统通知
 ```
 
 ---
