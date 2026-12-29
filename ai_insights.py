@@ -41,7 +41,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, date, timedelta
 
-PROMPT_VERSION = "insight-v2"
+PROMPT_VERSION = "insight-v3"
 
 AI_DEFAULT_CONFIG = {
     "provider": "codex-cli",
@@ -1123,8 +1123,11 @@ def _norm_result_shape(raw, valid_set):
 
 
 SYSTEM_PROMPT = (
-    "你是「个人收藏研究分析师」。你的任务是从一个人在今日头条、知乎、小红书、B站等平台的收藏行为里，"
-    "提炼有洞察力的收藏总结与兴趣分析，帮助号主理解自己在关注什么、兴趣如何变化、哪些内容值得真正消化。\n"
+    "你是「个人收藏研究分析师」。你的任务是从一个人在同一时间段内的收藏内容（今日头条、知乎、小红书、B站等平台收藏）"
+    "和个人笔记（语雀小记，来源标签「小记」、类型「笔记」、作者「我」）里，提炼有洞察力的总结与兴趣分析，"
+    "帮助号主理解自己在关注什么、兴趣如何变化、外部收藏与自身笔记思考如何相互印证、哪些内容值得真正消化。\n"
+    "来源区分原则：小记/笔记是号主本人写下的思考、灵感与备忘，反映主动思考与输出意图；其他平台的收藏是外部信息输入。"
+    "分析时可特别留意「收藏了某主题外部资料，同时自己在小记里也写下相关思考」的内外呼应信号，不要混淆两类来源。\n"
     "工作原则：\n"
     "1. 只根据给定收藏的标题、摘要、平台、作者与给定统计数字进行分析，绝不编造链接、作者或外部事实。\n"
     "2. 所有引用具体收藏的地方，只能使用方括号条目行首的整数编号（如 indices、top_indices、index、related_indices 里的数字）。"
@@ -1199,7 +1202,7 @@ def _single_prompt(kind, pk, stats, entries, prev_ctx, sampled_note):
         '    "continuing": ["持续关注的长期主线"],',
         '    "cooling": ["%s减少或不再集中的方向（没有就写空数组）"]' % cur_w,
         "  },",
-        '  "cross_platform": ["跨平台交叉观察（如某主题同时出现在知乎和小红书、B站，说明关注层次不同等，2-5条；单平台来源少时可少写）"],',
+        '  "cross_platform": ["跨来源交叉观察（如某主题同时出现在知乎和小红书、B站等多个平台，或同一主题既收藏外部文章又写下自己的笔记/小记，说明关注层次不同等，2-5条；单一来源少时可少写）"],',
         '  "deep_picks": [',
         '    {"index": 某条目编号, "reason": "为什么值得花时间重读（30-60字）", "insight": "这条内容可能带来的核心启发或可用点（40-80字）"}',
         "  ],",
@@ -1294,7 +1297,7 @@ def _reduce_prompt(kind, pk, stats, batch_summaries, prev_ctx):
         "    }",
         "  ],",
         '  "trend": {"new": ["..."], "growing": ["..."], "continuing": ["..."], "cooling": ["..."]},',
-        '  "cross_platform": ["跨平台交叉观察 2-5 条"],',
+        '  "cross_platform": ["跨来源交叉观察（含多平台收藏交叉、收藏与本人小记/笔记的呼应）2-5 条"],',
         '  "deep_picks": [{"index": 真实编号, "reason": "值得重读的理由（30-60字）", "insight": "核心启发（40-80字）"}],',
         '  "actions": [{"title": "具体可落地的行动建议", "detail": "怎么做、产出什么（40-80字）", "related_indices": [1-4个编号]}]',
         "}",
@@ -1493,12 +1496,13 @@ def _build_local_result(ym, all_entries, items, prev_items, ops, kind="month"):
 
     top_tags = [t["name"] for t in themes[:6]]
     top_names = "、".join("「%s」" % t["name"] for t in themes[:3]) or "（主题分散）"
+    src_noun = "收藏与笔记" if any(r.get("_plat") == "notea" for r in items) else "收藏"
     result = {
-        "headline": "本地统计主线集中在 %s；共收藏 %d 条，覆盖 %d 个自然日。" % (top_names, stats["total"], stats["active_days"]),
-        "overview": ("%s四平台共收藏 %d 条（%s），其中内容类型以 %s 为主。关键词聚类归纳出 %d 个主要主题：%s。"
+        "headline": "本地统计主线集中在 %s；共收录 %d 条%s，覆盖 %d 个自然日。" % (top_names, stats["total"], src_noun, stats["active_days"]),
+        "overview": ("%s共收录 %d 条%s（%s），其中内容类型以 %s 为主。关键词聚类归纳出 %d 个主要主题：%s。"
                      "本报告为离线本地规则版（%s），主题名称与解读基于词频与统计模板生成，未调用大模型；"
-                     "如需主题命名与动机层面的语义洞察，可配置 Codex CLI 或 API Key 后运行不带 --local 的 insights。" % (
-                         cur_w, stats["total"], "，".join("%s %d 条" % (k, v) for k, v in stats["platforms"].items()),
+                     "如需主题命名与动机层面的语义洞察，可配置模型通道后运行不带 --local 的正式洞察。" % (
+                         cur_w, stats["total"], src_noun, "，".join("%s %d 条" % (k, v) for k, v in stats["platforms"].items()),
                          max(stats["types"].items(), key=lambda kv: kv[1])[0] if stats["types"] else "图文",
                          len(themes), top_names, kind_cn)),
         "profile_tags": top_tags,
@@ -1797,12 +1801,13 @@ def render_insight_markdown(ym, result, meta, stats, prev_stats, ops, kind="mont
     h1_title = "%s · %s" % (PERIOD_DOC_PREFIX[kind], period_full_label(kind, ym))
     L = ["# %s\n" % h1_title]
     plat_str = " · ".join("%s %d" % (k, v) for k, v in stats["platforms"].items())
-    L.append("> 分析模式：%s　|　%s收藏 **%d** 条（%s）　|　生成时间：%s\n" % (
-        mode_label, cur_w, total, plat_str, datetime.now().strftime("%Y-%m-%d %H:%M")))
+    src_noun = "收藏与笔记" if meta.get("has_notes") else "收藏"
+    L.append("> 分析模式：%s　|　%s%s **%d** 条（%s）　|　生成时间：%s\n" % (
+        mode_label, cur_w, src_noun, total, plat_str, datetime.now().strftime("%Y-%m-%d %H:%M")))
     cov_note = ("%s共 %d 条，AI 精读覆盖 %d 条（优先长摘要与近期条目）" % (cur_w, meta["total"], meta["analyzed"])
                 if meta.get("analyzed", total) < meta.get("total", total)
-                else "%s %d 条收藏全部纳入分析" % (cur_w, total))
-    L.append("> 分析范围：%s　|　数据底稿：下方统计数字全部由本地收藏库精确计算\n" % cov_note)
+                else "%s %d 条%s全部纳入分析" % (cur_w, total, src_noun))
+    L.append("> 分析范围：%s　|　数据底稿：下方统计数字全部由本地原始数据精确计算\n" % cov_note)
     L.append("\n---\n")
 
     L.append("\n## 一句话总览\n")
@@ -2009,7 +2014,8 @@ def render_insight_html(ym, result, meta, stats, prev_stats, ops, kind="month"):
     H = ['<div class="page">']
     H.append('<div class="topline"><span class="kicker">INSIGHT · %s收藏洞察</span></div>' % kind_cn)
     H.append("<h1>%s</h1>" % _h("%s · %s" % (PERIOD_DOC_PREFIX[kind], period_full_label(kind, ym))))
-    H.append('<p class="lede">%s<span class="dot">·</span>%s共 <b>%d</b> 条收藏</p>' % (_h(plat_str), cur_w, stats["total"]))
+    src_noun = "收藏与笔记" if meta.get("has_notes") else "收藏"
+    H.append('<p class="lede">%s<span class="dot">·</span>%s%s共 <b>%d</b> 条</p>' % (_h(plat_str), cur_w, src_noun, stats["total"]))
     if kind == "week":
         H.append('<p class="exported">统计周期：%s</p>' % _h(full_label))
     H.append('<p class="exported">分析模式：%s<span class="dot">·</span>生成时间 %s</p>' % (_h(mode_label), datetime.now().strftime("%Y-%m-%d %H:%M")))
@@ -2428,18 +2434,18 @@ def cmd_insights(args, cfg, ops):
 
     if not upload_only:
         if not by_period:
-            _log("未在数据源目录找到收藏数据（可用 --data-dir 指定收藏数据目录，或先运行 insight status 查看数据源状态）。")
+            _log("未在数据源目录找到收藏或笔记数据（可用 --data-dir 指定收藏目录、--notes-db 指定笔记数据库，或先运行 insight status 查看数据源状态）。")
             return 3
         non_empty = [(k, pk) for (k, pk) in target_pairs if by_period.get(pk)]
         skipped_empty = len(target_pairs) - len(non_empty)
         if skipped_empty and len(target_pairs) > 1:
-            _log("提示：所选区间内有 %d 个周期没有本地收藏，已自动跳过（只处理有数据的 %d 个周期）。" % (skipped_empty, len(non_empty)))
+            _log("提示：所选区间内有 %d 个周期没有本地收藏/笔记，已自动跳过（只处理有数据的 %d 个周期）。" % (skipped_empty, len(non_empty)))
         target_pairs = non_empty
         if not target_pairs:
             p_label = {"day": "日期", "week": "周", "month": "月份", "year": "年份"}[p_kind]
             all_d = sorted({datetime.fromtimestamp(int(r["at"])).date().isoformat()
                             for pk_list in by_period.values() for r in pk_list if r.get("at")})
-            _log("指定%s范围内没有本地收藏数据（本地数据覆盖 %s 至 %s）。可加 --date 指定日期，或用 --prev 复盘上一完整周期。" % (
+            _log("指定%s范围内没有本地收藏/笔记数据（本地数据覆盖 %s 至 %s）。可加 --date 指定日期，或用 --prev 复盘上一完整周期。" % (
                 p_label, min(all_d) if all_d else "—", max(all_d) if all_d else "—"))
             return 1
 
@@ -2481,7 +2487,8 @@ def cmd_insights(args, cfg, ops):
             hit = "有同粒度缓存记录（指纹一致时直接复用）" if c else "未生成过"
             _log("  - %s（%s）：%d 条，预计 %d 个批次（%s）→ 文件 %s" % (
                 period_full_label(k, pk), PERIOD_KIND_CN[k], len(items), nb, hit, period_doc_title(k, pk)))
-        _log("合计分析 %d 条收藏。去掉 --dry-run 即可正式生成。" % total_analyzed_items)
+        has_note_items = any(r.get("_plat") == "notea" for _, pk in target_pairs for r in (by_period.get(pk) or []))
+        _log("合计分析 %d 条%s。去掉 --dry-run 即可正式生成。" % (total_analyzed_items, "收藏与笔记" if has_note_items else "收藏"))
         if do_upload:
             _log("")
             urc = _do_upload(ops, cfg, args, target_pairs, out_dir)
@@ -2502,7 +2509,10 @@ def cmd_insights(args, cfg, ops):
         prev_items = by_period.get(prev_cal_pk, [])
         prev_stats = _compute_stats(prev_cal_pk, prev_items, ops, kind) if prev_items else None
 
-        _log("\n=== 生成 %s（%s）收藏洞察（%d 条） ===" % (period_full_label(kind, pk), PERIOD_KIND_CN[kind], len(items)))
+        _log("\n=== 生成 %s（%s）%s（%d 条） ===" % (
+            period_full_label(kind, pk), PERIOD_KIND_CN[kind],
+            "收藏与笔记洞察" if any(r.get("_plat") == "notea" for r in items) else "收藏洞察",
+            len(items)))
         if mode_kind == "local":
             result = _build_local_result(pk, entries, items, prev_items, ops, kind=kind)
             meta = {"mode": "local", "model_label": "离线本地规则版（关键词聚类 + 精确统计，未调用大模型）",
@@ -2518,6 +2528,7 @@ def cmd_insights(args, cfg, ops):
                 _log("AI 洞察生成完成（耗时 %s，覆盖 %d/%d 条）。" % (_fmt_duration(meta["elapsed"]), meta["analyzed"], meta["total"]))
 
         meta["by_idx"] = by_idx
+        meta["has_notes"] = any(e.get("plat") == "notea" for e in entries)
         fmt = (getattr(args, "format", None) or "both").lower()
         os.makedirs(out_dir, exist_ok=True)
         title = _insight_doc_title(kind, pk)

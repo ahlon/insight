@@ -1,12 +1,12 @@
 # insight —— 个人收藏 AI 总结与兴趣洞察 CLI
 
-`insight` 是一个独立运行的命令行工具，基于本地收藏记录生成 **日度 / 周度 / 月度 / 年度** AI 洞察报告（Markdown + HTML 双格式），并可自动同步到语雀知识库对应的年份 / 月份目录下。
+`insight` 是一个独立运行的命令行工具，基于**同一时间周期内的收藏记录与个人笔记（语雀小记）**生成 **日度 / 周度 / 月度 / 年度** AI 洞察报告（Markdown + HTML 双格式），并可自动同步到语雀知识库对应的年份 / 月份目录下。
 
-支持今日头条、知乎、小红书、B站四个来源，报告包含：
+收藏来源支持今日头条、知乎、小红书、B站；个人笔记来源支持 `notea`（语雀小记）本地 SQLite 数据文件。两类数据在同一周期内合并分析（上一周期基线也同步合并），报告包含：
 
 - **核心兴趣主题聚类**：主题概括、兴趣信号、主题内平台分布，附真实收藏标题与链接；
 - **兴趣迁移与环比变化**：与昨日 / 上周 / 上月 / 去年基线对比（新出现 / 升温 / 持续 / 降温）；
-- **跨平台交叉信号**：同一兴趣在多个平台同时出现的强信号；
+- **跨来源交叉信号**：同一兴趣在多个平台同时出现、或外部收藏与本人笔记小记相互呼应的信号；
 - **值得重读的精选收藏、可执行行动清单、兴趣画像标签**；
 - **本地精确统计底稿**：渠道、类型、时段、活跃天数、作者 Top 榜——所有统计数字均由本地 Python 精确计算，不依赖模型估算。
 
@@ -77,11 +77,28 @@ JSON 文件可以是记录数组，也可以是 `{"items": [...]}` 结构。每�
 | `ct` | 原始类型码 | 可选，`60` 视为文章，`0/49` 视为视频 |
 | `u` | 原文链接 | 头条记录缺省 `u` 时按 `id` 与类型自动拼出头条链接 |
 
-查看当前 `data_dir` 下读到了多少条数据、覆盖什么日期范围：
+### 语雀小记 / 笔记数据源（可选，默认开启）
+
+除了外部平台的收藏内容，`insight` 还支持把**同一时间周期内你本人写下的语雀小记笔记**一起纳入洞察，用来对照「外部输入（收藏）」与「主动思考（笔记）」：
+
+- **数据文件**：读取 `notea`（语雀小记工具）维护的本地 SQLite 数据库 `notea.db` 中的 `notes` 表（字段 `id`、`created_at`、`updated_at`、`content` 等），**始终以只读模式（`mode=ro`）打开，绝不修改数据库**。
+- **路径解析顺序**：命令行 `--notes-db` > 配置文件 `notes_db` > 环境变量 `NOTEA_HOME`（或兼容的 `YUQUE_NOTES_HOME`，取其下 `data/notea.db`）> 默认 `~/.notea/data/notea.db`。
+- **时间口径**：默认按 `created_at`（创建时间）归入日 / 周 / 月 / 年周期，与收藏的 `at` 时间戳口径完全一致（UTC ISO 时间自动转本地时区秒级时间戳）；也可配置 `notes_time_field: "updated_at"` 按最后更新时间归属。
+- **内容清洗**：直接解析语雀 Lake HTML，展开书签 / 链接卡片（提取标题与 URL）、代码块卡片（提取代码文本）与图片占位标记，去标签与 HTML 转义；首行前 48 字作为条目标题，全文纯文本作为摘要（`ab`），作者统一记为「我」，链接指向语雀小记页。纯空白小记自动忽略。
+- **统计与报告呈现**：合并后在「渠道构成」中作为独立渠道 **`小记`** 统计，在「内容类型」中作为 **`笔记`** 统计；AI 提示词明确区分「外部平台收藏」与「本人小记笔记」，并重点分析两者的内外呼应关系。`PROMPT_VERSION` 为 `insight-v3`，纳入笔记后缓存指纹自动更新，不会误用旧的纯收藏缓存。
+- **优雅降级与开关**：若未找到 `notea.db`（例如在未安装小记工具的机器上运行），仅打印一行提示并继续分析收藏，不报错中断；可用 `--no-notes` 单次关闭笔记来源，或用 `insight config --include-notes false` 持久关闭。
 
 ```bash
-insight status
+insight --daily --date today                         # 今天收藏 + 今天小记一起分析（默认）
+insight --weekly --prev --no-notes                   # 只看上周收藏的洞察（本次关闭笔记）
+insight --monthly --with-notes                       # 本次强制包含笔记（即使 config 里关掉了）
+insight --monthly --notes-db /path/to/notea.db       # 单次指定笔记 SQLite 文件路径
+insight config --include-notes true                  # 持久开启/关闭默认纳入笔记
+insight config --notes-time-field updated_at         # 改为按「最后更新时间」归入周期（created_at / updated_at）
+insight config --notes-db /path/to/notea.db          # 持久设置数据库路径（传 "" 恢复自动定位）
 ```
+
+`insight status` 会同时显示收藏与笔记数据库的状态（路径是否存在、库内小记总数与时间范围，以及默认合并的总条数）。
 
 ---
 
@@ -135,6 +152,8 @@ insight --daily --from 2026-12-01 --to 2026-12-07  # 按日批量生成
 | `--format` | `both`（默认，MD+HTML）/ `md` / `html` |
 | `--out` | 输出目录（默认 `<workdir>/out/insights`；自定义目录默认不自动上传） |
 | `--data-dir` | 单次指定收藏数据源目录（不改 `config.json`） |
+| `--with-notes` / `--no-notes` | 单次强制纳入 / 不纳入语雀小记笔记（覆盖 `include_notes` 配置） |
+| `--notes-db` | 单次指定 `notea` 的 SQLite 数据库文件路径（默认自动定位 `~/.notea/data/notea.db`） |
 | `--config` / `--workdir` | 指定配置文件路径 / 输出与状态文件工作目录 |
 
 **标题与文件名规范：**
@@ -148,7 +167,7 @@ insight --daily --from 2026-12-01 --to 2026-12-07  # 按日批量生成
 
 ### 缓存机制
 
-AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。缓存键包含 **模型通道与模型标识**（如 `codebuddy-cli|<model>`、`codex-cli|<model>`），切换通道不会串用缓存。同一周期收藏条数、时间戳或模型未变时直接复用缓存秒出；加 `--force` 强制重算。
+AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。缓存键包含 **模型通道与模型标识**（如 `codebuddy-cli|<model>`、`codex-cli|<model>`），切换通道不会串用缓存。同一周期内合并后的收藏与笔记条数、时间戳或模型未变时直接复用缓存秒出；加 `--force` 强制重算。
 
 ---
 
@@ -168,11 +187,11 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 9. 只上传本地已生成的洞察（--upload-only）
 10. 预检本期与上传计划（--dry-run，不调模型、不写线上）
 11. 查看数据源与同步状态（status）
-12. 模型通道与同步配置（子菜单：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir）
+12. 模型通道与同步配置（子菜单：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置）
 0. 退出
 ```
 
-菜单顶部实时显示当前模型通道、`ai.auto_upload` 开关与数据源目录；开启自动上传时，生成类菜单项会标注「（生成后自动同步知识库）」。执行每个选项前会先打印对应的 `insight ...` 命令行，方便对照学习参数。
+菜单顶部实时显示当前模型通道、`ai.auto_upload` 开关、笔记纳入开关与数据源目录；开启自动上传时，生成类菜单项会标注「（生成后自动同步知识库）」。执行每个选项前会先打印对应的 `insight ...` 命令行，方便对照学习参数。
 
 ---
 
@@ -312,6 +331,9 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
 {
   "workdir": "",
   "data_dir": "",
+  "include_notes": true,
+  "notes_db": "",
+  "notes_time_field": "created_at",
   "ai": {
     "provider": "codex-cli",
     "auto_upload": true,
@@ -347,6 +369,9 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
 | --- | --- | --- |
 | `workdir` | `""` | 输出 `out/insights` 与 `state.json` 的目录，空字符串表示程序所在目录；相对路径相对配置文件所在目录解析 |
 | `data_dir` | `""` | 收藏数据源目录，空字符串时默认取 `workdir`；命令行 `--data-dir` 单次覆盖 |
+| `include_notes` | `true` | 是否默认把同一周期的语雀小记笔记与收藏一起分析（命令行 `--with-notes` / `--no-notes` 单次覆盖） |
+| `notes_db` | `""` | `notea` 的 SQLite 数据库文件路径，空字符串时自动按 `NOTEA_HOME` → `~/.notea/data/notea.db` 查找 |
+| `notes_time_field` | `"created_at"` | 笔记归入周期的时间字段：`created_at`（创建时间）或 `updated_at`（最后更新时间） |
 | `ai.provider` | `"codex-cli"` | 默认模型通道 |
 | `ai.auto_upload` | `true` | 正式 AI 洞察生成后是否自动上传（遵守 `--local` 与自定义 `--out` 安全边界） |
 | `ai.preset` / `ai.base_url` / `ai.model` | `""` | OpenAI 兼容接口预设、自定义接口地址、模型 ID（`model` 对 Codex/CodeBuddy 通道同样可用于指定模型） |
@@ -363,13 +388,16 @@ insight config --ai-provider codebuddy-cli        # 改模型通道
 insight config --auto-upload false                # 全局关闭自动上传
 insight config --auto-upload true                 # 重新开启自动上传
 insight config --data-dir /path/to/collections    # 修改默认数据源目录
+insight config --include-notes true               # 默认纳入语雀小记笔记（false 关闭）
+insight config --notes-time-field created_at      # 按笔记创建时间归入周期（或 updated_at）
+insight config --notes-db /path/to/notea.db       # 指定笔记数据库路径
 ```
 
 ---
 
 ## 常见问题与定时任务
 
-**1. 运行提示「未在数据源目录找到收藏数据」**
+**1. 运行提示「未在数据源目录找到收藏或笔记数据」**
 运行 `insight status` 查看当前 `data_dir` 以及各平台 JSON 是否命中。可以用 `insight config --data-dir /你的数据目录` 持久指定，或单次 `insight --data-dir /你的数据目录 --daily` 运行。
 
 **2. 只想生成本地文件，不碰线上知识库**

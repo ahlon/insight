@@ -1,6 +1,9 @@
 {
   "workdir": "",
   "data_dir": "",
+  "include_notes": true,
+  "notes_db": "",
+  "notes_time_field": "created_at",
   "ai": {
     "provider": "codex-cli",
     "auto_upload": true,

@@ -20,11 +20,16 @@ insight —— 个人收藏 AI 总结与兴趣洞察命令行工具（按日 / �
 """
 
 import argparse
+import html as _html
 import json
 import os
+import re
 import shlex
+import sqlite3
 import sys
-from datetime import datetime
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.realpath(__file__))
 if BASE_DIR not in sys.path:
@@ -47,9 +52,11 @@ PROVIDER_ALIASES = {
 PROVIDER_CHOICES_HINT = "codex-cli / codebuddy-cli / auto / openai / ollama / claude-cli / local"
 
 PLATFORM_ORDER = ["toutiao", "zhihu", "xiaohongshu", "bilibili"]
-PLATFORM_SHORT = {"toutiao": "头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "B站"}
-SRC_TAGS = {"toutiao": "【头条】", "zhihu": "【知乎】", "xiaohongshu": "【小红书】", "bilibili": "【B站】"}
-PLATFORM_FULL = {"toutiao": "今日头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "哔哩哔哩"}
+PLATFORM_SHORT = {"toutiao": "头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "B站", "notea": "小记"}
+SRC_TAGS = {"toutiao": "【头条】", "zhihu": "【知乎】", "xiaohongshu": "【小红书】", "bilibili": "【B站】", "notea": "【小记】"}
+PLATFORM_FULL = {"toutiao": "今日头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "哔哩哔哩", "notea": "语雀小记"}
+NOTE_WEB_URL = "https://www.yuque.com/dashboard/notes"
+NOTE_TIME_FIELDS = ("created_at", "updated_at")
 
 PALETTE_CSS = """
   :root {
@@ -113,6 +120,9 @@ def expand(path):
 DEFAULT_CONFIG = {
     "workdir": "",
     "data_dir": "",
+    "include_notes": True,
+    "notes_db": "",
+    "notes_time_field": "created_at",
     "ai": dict(AI_DEFAULT_CONFIG),
     "sync": {"target": "yuque"},
     "targets": default_target_configs(),
@@ -181,6 +191,11 @@ def load_config(args):
         cfg["data_dir"] = expand(dd_arg)
     else:
         cfg["data_dir"] = _resolve_rel_path(cfg.get("data_dir"), cfg_dir) or cfg["workdir"]
+
+    # 笔记数据源开关与归入周期的时间字段
+    cfg["include_notes"] = bool(cfg.get("include_notes", True))
+    if (cfg.get("notes_time_field") or "").strip() not in NOTE_TIME_FIELDS:
+        cfg["notes_time_field"] = "created_at"
 
     raw_target = (getattr(args, "target", None) or (cfg.get("sync") or {}).get("target") or "yuque")
     try:
@@ -277,6 +292,8 @@ def load_merged_records(data_dir):
 
 
 def kind_of(r):
+    if r.get("_plat") == "notea" or r.get("_is_note"):
+        return "笔记"
     k = r.get("kind")
     if k in ("视频", "文章", "图文"):
         return k
@@ -288,10 +305,187 @@ def kind_of(r):
     return "图文"
 
 
+# --------------------------------------------------------------------------
+# 语雀小记 / 笔记数据源（notea 的 SQLite 数据文件 notea.db，只读打开）
+# --------------------------------------------------------------------------
+
+def resolve_notes_db(cfg, args=None):
+    """解析 notea 数据库路径：--notes-db > config.json notes_db > 环境变量 NOTEA_HOME / YUQUE_NOTES_HOME > ~/.notea/data/notea.db。"""
+    p = (getattr(args, "notes_db", None) or "").strip() if args is not None else ""
+    if p:
+        return expand(p)
+    p = (cfg.get("notes_db") or "").strip()
+    if p:
+        if os.path.isabs(os.path.expanduser(p)):
+            return expand(p)
+        return _resolve_rel_path(p, os.path.dirname(cfg.get("_config_path") or os.path.join(BASE_DIR, "config.json")))
+    home_env = (os.environ.get("NOTEA_HOME") or os.environ.get("YUQUE_NOTES_HOME") or "").strip()
+    if home_env:
+        return os.path.join(expand(home_env), "data", "notea.db")
+    return os.path.join(os.path.expanduser("~"), ".notea", "data", "notea.db")
+
+
+def should_include_notes(cfg, args=None):
+    if args is not None:
+        if getattr(args, "no_notes", False):
+            return False
+        if getattr(args, "with_notes", False):
+            return True
+    return bool(cfg.get("include_notes", True))
+
+
+def _iso_to_ts(s):
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _decode_card_value(raw_attr):
+    s = _html.unescape(raw_attr or "")
+    if s.startswith("data:"):
+        s = s[5:]
+    if not s.lstrip().startswith("{") and "%" in s:
+        try:
+            s2 = urllib.parse.unquote(s)
+            if s2.lstrip().startswith("{"):
+                s = s2
+        except Exception:
+            pass
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+
+
+def _card_plain_text(m):
+    tag = m.group(0)
+    nm = re.search(r'\bname="([^"]+)"', tag)
+    cname = nm.group(1) if nm else ""
+    vm = re.search(r'\bvalue="([^"]*)"', tag)
+    val = _decode_card_value(vm.group(1)) if vm else None
+    if not isinstance(val, dict):
+        return " "
+
+    def _d(k):
+        d = val.get("detail")
+        return d.get(k) if isinstance(d, dict) else None
+
+    if val.get("code"):
+        code = re.sub(r"\s+", " ", str(val["code"])).strip()
+        return " 代码：" + code[:300] + " "
+    if cname == "image":
+        return " [图片] " if val.get("src") else " "
+
+    title = val.get("text") or _d("title") or val.get("title") or ""
+    u = val.get("src") or val.get("url") or ""
+    title = str(title).strip() if title else ""
+    if title and u:
+        if title == u or (title.startswith(u[:60]) and len(title) < len(u) + 5):
+            return " %s " % u
+        return " %s（%s） " % (title, u)
+    tail = (u or title).strip()
+    return (" " + tail + " ") if tail else " "
+
+
+def lake_html_to_title_and_text(raw):
+    """把 notea 存的语雀 Lake HTML 正文提取为（首行摘要标题, 干净纯文本摘要）。"""
+    if not raw:
+        return "", ""
+    text = re.sub(r"<!doctype\s+lake[^>]*>", " ", str(raw), flags=re.I)
+    text = re.sub(r"<meta[^>]*?>", " ", text, flags=re.I)
+    text = re.sub(r"<card\b[^>]*?>", _card_plain_text, text, flags=re.S)
+    text = re.sub(r"</card>", " ", text)
+    text = re.sub(r"<cursor\b[^>]*?(?:/>|>\s*</cursor>|>)", " ", text, flags=re.S)
+    text = re.sub(r"</cursor>", " ", text)
+    # 块级结束标签与换行标签转为换行，方便取首行作为标题
+    text = re.sub(r"</(?:p|div|li|h[1-6]|blockquote|tr)>|<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = _html.unescape(text).replace("​", "").replace("\xa0", " ")
+    lines = []
+    for ln in text.splitlines():
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if ln:
+            lines.append(ln)
+    if not lines:
+        return "", ""
+    first = lines[0]
+    title = re.sub(r"\s+", " ", first).strip()
+    if len(title) > 48:
+        title = title[:48].rstrip() + "…"
+    plain = " ".join(lines)
+    return title, plain
+
+
+def load_notea_records(db_path, time_field="created_at"):
+    """从 notea 的 SQLite 库只读读取笔记，转成与收藏相同字段的紧凑记录（at 为 Unix 秒，_plat='notea'）。"""
+    if not os.path.isfile(db_path):
+        return []
+    col = time_field if time_field in NOTE_TIME_FIELDS else "created_at"
+    try:
+        uri = Path(db_path).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=10)
+        try:
+            rows = conn.execute("SELECT id, %s, content FROM notes" % col).fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        log("读取笔记数据库失败 %s：%s" % (db_path, e))
+        return []
+
+    out = []
+    for nid, t_str, content in rows:
+        ts = _iso_to_ts(t_str)
+        if not ts:
+            continue
+        title, plain = lake_html_to_title_and_text(content)
+        if not plain and not title:
+            continue
+        out.append({
+            "id": "note-%s" % nid,
+            "at": ts,
+            "t": title or ("小记 #%s" % nid),
+            "ab": plain or title,
+            "au": "我",
+            "kind": "笔记",
+            "u": NOTE_WEB_URL,
+            "_plat": "notea",
+            "_is_note": True,
+            "note_id": nid,
+        })
+    return out
+
+
+def _notea_db_summary(db_path, time_field="created_at"):
+    """只读快速统计 notea 库总条数与指定时间字段的覆盖日期（不做全文 HTML 解析）。"""
+    if not os.path.isfile(db_path):
+        return None, "数据库文件不存在"
+    col = time_field if time_field in NOTE_TIME_FIELDS else "created_at"
+    try:
+        conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            total, lo, hi = conn.execute("SELECT COUNT(*), MIN(%s), MAX(%s) FROM notes" % (col, col)).fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        return None, "读取失败：%s" % e
+    def _fmt(s):
+        ts = _iso_to_ts(s)
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "—"
+    return int(total or 0), "%s 至 %s（按 %s）" % (_fmt(lo), _fmt(hi), col)
+
+
 def url_of(r, plat="toutiao"):
     if r.get("u"):
         return r["u"]
     p = plat or r.get("_plat") or "toutiao"
+    if p == "notea":
+        return NOTE_WEB_URL
     if p == "toutiao" and r.get("id"):
         seg = {"文章": "article", "视频": "video", "图文": "group"}[kind_of(r)]
         return "https://www.toutiao.com/%s/%s/" % (seg, r["id"])
@@ -302,13 +496,31 @@ def src_tag(r):
     return SRC_TAGS.get(r.get("_plat") or "toutiao", "【头条】")
 
 
-def build_ops(cfg):
+def build_ops(cfg, args=None):
+    inc_notes = should_include_notes(cfg, args)
+    notes_db = resolve_notes_db(cfg, args)
+    ntf = cfg.get("notes_time_field") or "created_at"
+    cache = {}
+
+    def _combined(_wd):
+        if "merged" not in cache:
+            favs = load_merged_records(cfg["data_dir"])
+            notes = []
+            if inc_notes:
+                if os.path.isfile(notes_db):
+                    notes = load_notea_records(notes_db, ntf)
+                else:
+                    log("提示：已开启笔记数据源（include_notes=true），但未找到 notea 数据库文件 %s；本次只使用收藏数据（可用 --notes-db 指定路径或 --no-notes 关闭提示）。" % notes_db)
+            cache["merged"] = favs + notes
+        return list(cache["merged"])
+
+    plat_order = list(PLATFORM_ORDER) + (["notea"] if inc_notes else [])
     return {
-        "load_merged_records": lambda _wd: load_merged_records(cfg["data_dir"]),
+        "load_merged_records": _combined,
         "kind_of": kind_of,
         "url_of": url_of,
         "src_tag": src_tag,
-        "platform_order": list(PLATFORM_ORDER),
+        "platform_order": plat_order,
         "platform_short": dict(PLATFORM_SHORT),
         "palette_css": PALETTE_CSS,
         "load_state": load_state,
@@ -327,7 +539,7 @@ def cmd_run(args):
     except SystemExit as e:
         log(str(e))
         return 1
-    ops = build_ops(cfg)
+    ops = build_ops(cfg, args)
     return int(_core_cmd_insights(args, cfg, ops) or 0)
 
 
@@ -337,7 +549,7 @@ def cmd_doctor(args):
     except SystemExit as e:
         log(str(e))
         return 1
-    ops = build_ops(cfg)
+    ops = build_ops(cfg, args)
     log(_core_doctor_report(cfg, ops))
     return 0
 
@@ -379,6 +591,18 @@ def cmd_status(args):
             plat, PLATFORM_SHORT[plat], len(dated), _fmt_ts_range(dated),
             fp or "未找到对应 JSON"))
     log("四平台合计有效收藏：%d 条" % total)
+    inc_notes = bool(cfg.get("include_notes", True))
+    ndb = resolve_notes_db(cfg)
+    ntf = cfg.get("notes_time_field") or "created_at"
+    n_total, n_range = _notea_db_summary(ndb, ntf)
+    log("笔记数据源（notea SQLite）：include_notes=%s（本次默认%s）" % ("true" if inc_notes else "false", "纳入" if inc_notes else "不纳入"))
+    log("  - 数据库：%s（%s）" % (ndb, "存在" if os.path.isfile(ndb) else "未找到"))
+    if n_total is not None:
+        log("  - 库内小记：%d 条  范围：%s" % (n_total, n_range))
+    else:
+        log("  - %s" % n_range)
+    if inc_notes and n_total is not None:
+        log("收藏 + 笔记默认合计：%d 条（生成某个周期时只取该周期内的两类内容合并分析）" % (total + n_total))
     log("本地输出目录：%s" % os.path.join(cfg["workdir"], "out", "insights"))
     out_dir = os.path.join(cfg["workdir"], "out", "insights")
     local_md = sorted(f for f in os.listdir(out_dir) if f.endswith(".md")) if os.path.isdir(out_dir) else []
@@ -406,6 +630,10 @@ def _print_config_summary(cfg):
     ins_repo = (yc.get("insights_repo") or yc.get("repo") or "").strip()
     log("【insight 当前配置】（%s）" % cfg["_config_path"])
     log("  data_dir（收藏数据源目录）：%s" % cfg["data_dir"])
+    log("  include_notes（纳入语雀小记笔记）：%s ｜ notes_time_field（归入周期时间字段）：%s" % (
+        cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at"))
+    log("  notes_db（笔记数据库）：%s%s" % (
+        resolve_notes_db(cfg), "" if os.path.isfile(resolve_notes_db(cfg)) else "（文件不存在）"))
     log("  workdir（输出与状态目录）：%s" % cfg["workdir"])
     log("  ai.provider（模型通道）：%s" % aicfg.get("provider"))
     log("  ai.model（指定模型，留空用默认）：%s" % (aicfg.get("model") or "（默认）"))
@@ -449,6 +677,25 @@ def cmd_config(args):
         v = args.set_data_dir.strip()
         raw["data_dir"] = expand(v) if v else ""
         changed.append("data_dir=%s" % (raw["data_dir"] or "（默认 workdir）"))
+    if getattr(args, "include_notes", None) is not None:
+        try:
+            iv = _parse_bool_str(args.include_notes)
+        except ValueError as e:
+            log(str(e))
+            return 1
+        raw["include_notes"] = iv
+        changed.append("include_notes=%s" % ("true" if iv else "false"))
+    if getattr(args, "set_notes_db", None) is not None:
+        v = args.set_notes_db.strip()
+        raw["notes_db"] = expand(v) if v else ""
+        changed.append("notes_db=%s" % (raw["notes_db"] or "（自动定位 ~/.notea/data/notea.db）"))
+    if getattr(args, "notes_time_field", None):
+        tf = args.notes_time_field.strip()
+        if tf not in NOTE_TIME_FIELDS:
+            log("notes_time_field 只支持 created_at 或 updated_at。")
+            return 1
+        raw["notes_time_field"] = tf
+        changed.append("notes_time_field=%s" % tf)
 
     if changed:
         _atomic_write_json(cfg_path, raw)
@@ -532,6 +779,37 @@ def _ask_custom_period_args():
         return None
 
 
+def _menu_notes(cfg):
+    while True:
+        log("\n【语雀小记（笔记）数据源】")
+        log("  当前：纳入笔记=%s，时间字段=%s，库路径=%s" % (
+            cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at", resolve_notes_db(cfg)))
+        log("  1. 开关「纳入笔记」（include_notes）")
+        log("  2. 切换归入周期的时间字段（created_at 创建时间 / updated_at 更新时间）")
+        log("  3. 修改 notea.db 数据库路径（留空则自动定位 ~/.notea/data/notea.db）")
+        log("  0. 返回配置菜单")
+        c = _ask("请选择 [0-3]: ", "0")
+        if c is None or c == "0":
+            return
+        if c == "1":
+            cur = cfg.get("include_notes", True)
+            main(["config", "--include-notes", "false" if cur else "true"])
+        elif c == "2":
+            tf = _ask("输入 created_at 或 updated_at：")
+            if tf:
+                main(["config", "--notes-time-field", tf])
+        elif c == "3":
+            d = _ask("notea.db 文件路径（输入 auto 或留空恢复自动定位；输入 cancel 取消）：", "")
+            if d and d.lower() != "cancel":
+                main(["config", "--notes-db", "" if d.lower() == "auto" else d])
+        else:
+            log("无效选项。")
+        try:
+            cfg = load_config(NS_FOR_REPL)
+        except SystemExit:
+            pass
+
+
 def _menu_config(cfg):
     while True:
         log("\n【模型与同步配置】")
@@ -540,8 +818,9 @@ def _menu_config(cfg):
         log("  3. 检查 AI 模型通道状态（doctor）")
         log("  4. 检查语雀知识库连通性")
         log("  5. 修改默认收藏数据源目录（data_dir）")
+        log("  6. 设置语雀小记（笔记）数据源（开关 / 时间字段 / 库路径）")
         log("  0. 返回主菜单")
-        c = _ask("请选择 [0-5]: ", "0")
+        c = _ask("请选择 [0-6]: ", "0")
         if c is None or c == "0":
             return
         if c == "1":
@@ -563,6 +842,8 @@ def _menu_config(cfg):
             d = _ask("新的 data_dir 绝对路径（留空取消）：", "")
             if d:
                 main(["config", "--data-dir", d])
+        elif c == "6":
+            _menu_notes(cfg)
         else:
             log("无效选项。")
         try:
@@ -593,8 +874,9 @@ def run_repl():
         au = aicfg.get("auto_upload", True)
         log("\n===============================")
         log("insight · 收藏洞察")
-        log("模型通道：%s ｜ 生成后自动上传：%s ｜ 数据源：%s" % (
-            aicfg.get("provider"), "开" if au else "关", cfg["data_dir"]))
+        log("模型通道：%s ｜ 生成后自动上传：%s ｜ 笔记小记：%s" % (
+            aicfg.get("provider"), "开" if au else "关", "纳入" if cfg.get("include_notes", True) else "不纳入"))
+        log("数据源：收藏 %s ＋ 笔记 %s" % (cfg["data_dir"], resolve_notes_db(cfg)))
         log("===============================")
         menu = [
             ("1", "本月洞察（本月截至今天）", ["--monthly", "--date", "today"]),
@@ -728,6 +1010,13 @@ def build_parser():
     ins.add_argument("--open-web", action="store_true", help="上传失败时自动在浏览器打开对应文档网页")
     ins.add_argument("--dry-run", action="store_true", help="只预检粒度/周期/条数/模型通道与上传计划，不调模型、不做任何线上写操作")
     ins.add_argument("--doctor", action="store_true", help="只做 AI 模型通道自检")
+    ng = ins.add_mutually_exclusive_group()
+    ng.add_argument("--with-notes", action="store_true", dest="with_notes", default=False,
+                    help="本次强制纳入语雀小记笔记（覆盖 config.json 的 include_notes=false）")
+    ng.add_argument("--no-notes", action="store_true", dest="no_notes", default=False,
+                    help="本次只用收藏数据，不纳入语雀小记笔记（覆盖 include_notes=true）")
+    ins.add_argument("--notes-db", default=None, metavar="路径",
+                     help="单次指定 notea 的 SQLite 数据库文件路径（默认读 config.json notes_db 或自动定位 ~/.notea/data/notea.db）")
     ins.set_defaults(func=cmd_run)
 
     c = sub.add_parser("config", help="查看或修改配置（模型通道、自动上传开关、数据源目录）及连通性检查")
@@ -738,6 +1027,12 @@ def build_parser():
                    help="设置生成后是否自动上传知识库（true / false），写入 config.json")
     c.add_argument("--data-dir", dest="set_data_dir", metavar="路径", default=None,
                    help="设置默认收藏数据源目录 data_dir 并写入 config.json")
+    c.add_argument("--include-notes", metavar="true|false", default=None,
+                   help="设置默认是否纳入语雀小记笔记（true / false），写入 config.json")
+    c.add_argument("--notes-db", dest="set_notes_db", metavar="路径", default=None,
+                   help="设置 notea.db 数据库文件路径并写入 config.json（传 \"\" 恢复自动定位 ~/.notea/data/notea.db）")
+    c.add_argument("--notes-time-field", metavar="created_at|updated_at", default=None,
+                   help="笔记按哪个时间归入洞察周期：created_at（创建时间，默认，与收藏时间口径一致）或 updated_at（最后更新时间）")
     c.add_argument("--check", action="store_true", help="检查当前知识库目标接口连通性（语雀读取目录树测试）")
     c.set_defaults(func=cmd_config)
 
