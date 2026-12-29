@@ -20,6 +20,7 @@ insight —— 个人收藏 AI 总结与兴趣洞察命令行工具（按日 / �
 """
 
 import argparse
+import glob
 import html as _html
 import json
 import os
@@ -27,6 +28,7 @@ import re
 import shlex
 import sqlite3
 import sys
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,11 +54,23 @@ PROVIDER_ALIASES = {
 PROVIDER_CHOICES_HINT = "codex-cli / codebuddy-cli / auto / openai / ollama / claude-cli / local"
 
 PLATFORM_ORDER = ["toutiao", "zhihu", "xiaohongshu", "bilibili"]
-PLATFORM_SHORT = {"toutiao": "头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "B站", "notea": "小记"}
-SRC_TAGS = {"toutiao": "【头条】", "zhihu": "【知乎】", "xiaohongshu": "【小红书】", "bilibili": "【B站】", "notea": "【小记】"}
-PLATFORM_FULL = {"toutiao": "今日头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "哔哩哔哩", "notea": "语雀小记"}
+PLATFORM_SHORT = {
+    "toutiao": "头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "B站",
+    "notea": "小记", "dida": "滴答", "doubao": "豆包", "workbuddy": "WorkBuddy",
+}
+SRC_TAGS = {
+    "toutiao": "【头条】", "zhihu": "【知乎】", "xiaohongshu": "【小红书】", "bilibili": "【B站】",
+    "notea": "【小记】", "dida": "【滴答】", "doubao": "【豆包】", "workbuddy": "【WorkBuddy】",
+}
+PLATFORM_FULL = {
+    "toutiao": "今日头条", "zhihu": "知乎", "xiaohongshu": "小红书", "bilibili": "哔哩哔哩",
+    "notea": "语雀小记", "dida": "滴答清单", "doubao": "豆包对话", "workbuddy": "WorkBuddy 对话",
+}
 NOTE_WEB_URL = "https://www.yuque.com/dashboard/notes"
 NOTE_TIME_FIELDS = ("created_at", "updated_at")
+DIDA_WEB_URL = "https://www.dida365.com/"
+DIDA_TIME_MODES = ("completed_or_created", "completed", "created", "due")
+COREDATA_EPOCH_OFFSET = 978307200  # Apple CoreData CFAbsoluteTime (2001-01-01 UTC) → Unix 秒偏移
 
 PALETTE_CSS = """
   :root {
@@ -123,6 +137,14 @@ DEFAULT_CONFIG = {
     "include_notes": True,
     "notes_db": "",
     "notes_time_field": "created_at",
+    "include_dida": True,
+    "dida_db": "",
+    "dida_time_mode": "completed_or_created",
+    "include_chats": True,
+    "include_doubao": True,
+    "include_workbuddy": True,
+    "doubao_dir": "",
+    "workbuddy_dir": "",
     "ai": dict(AI_DEFAULT_CONFIG),
     "sync": {"target": "yuque"},
     "targets": default_target_configs(),
@@ -192,10 +214,16 @@ def load_config(args):
     else:
         cfg["data_dir"] = _resolve_rel_path(cfg.get("data_dir"), cfg_dir) or cfg["workdir"]
 
-    # 笔记数据源开关与归入周期的时间字段
+    # 各扩展数据源开关与时间口径
     cfg["include_notes"] = bool(cfg.get("include_notes", True))
     if (cfg.get("notes_time_field") or "").strip() not in NOTE_TIME_FIELDS:
         cfg["notes_time_field"] = "created_at"
+    cfg["include_dida"] = bool(cfg.get("include_dida", True))
+    if (cfg.get("dida_time_mode") or "").strip() not in DIDA_TIME_MODES:
+        cfg["dida_time_mode"] = "completed_or_created"
+    cfg["include_chats"] = bool(cfg.get("include_chats", True))
+    cfg["include_doubao"] = bool(cfg.get("include_doubao", True))
+    cfg["include_workbuddy"] = bool(cfg.get("include_workbuddy", True))
 
     raw_target = (getattr(args, "target", None) or (cfg.get("sync") or {}).get("target") or "yuque")
     try:
@@ -292,8 +320,13 @@ def load_merged_records(data_dir):
 
 
 def kind_of(r):
-    if r.get("_plat") == "notea" or r.get("_is_note"):
+    p = r.get("_plat")
+    if p == "notea" or r.get("_is_note"):
         return "笔记"
+    if p == "dida" or r.get("_is_task"):
+        return "任务"
+    if p in ("doubao", "workbuddy") or r.get("_is_chat"):
+        return "对话"
     k = r.get("kind")
     if k in ("视频", "文章", "图文"):
         return k
@@ -480,6 +513,542 @@ def _notea_db_summary(db_path, time_field="created_at"):
     return int(total or 0), "%s 至 %s（按 %s）" % (_fmt(lo), _fmt(hi), col)
 
 
+# --------------------------------------------------------------------------
+# 滴答清单数据源（TickTick Mac CoreData SQLite，只读打开，离线秒出含已完成任务）
+# --------------------------------------------------------------------------
+
+def _default_dida_db():
+    return os.path.join(os.path.expanduser("~"), "Library", "Group Containers",
+                        "75TY9UT8AY.com.TickTick.task.mac", "OSXCoreDataObjC.storedata")
+
+
+def _resolve_cfg_path(cfg, raw_path):
+    if os.path.isabs(os.path.expanduser(raw_path)):
+        return expand(raw_path)
+    return _resolve_rel_path(raw_path, os.path.dirname(cfg.get("_config_path") or os.path.join(BASE_DIR, "config.json")))
+
+
+def resolve_dida_db(cfg, args=None):
+    p = (getattr(args, "dida_db", None) or "").strip() if args is not None else ""
+    if p:
+        return expand(p)
+    p = (cfg.get("dida_db") or "").strip()
+    if p:
+        return _resolve_cfg_path(cfg, p)
+    return _default_dida_db()
+
+
+def should_include_dida(cfg, args=None):
+    if args is not None:
+        if getattr(args, "no_dida", False):
+            return False
+        if getattr(args, "with_dida", False):
+            return True
+    return bool(cfg.get("include_dida", True))
+
+
+def _cd_ts(v):
+    """CoreData CFAbsoluteTime（秒）→ Unix 秒。"""
+    try:
+        return int(float(v) + COREDATA_EPOCH_OFFSET) if v is not None and v != "" else None
+    except Exception:
+        return None
+
+
+def load_dida_records(db_path, time_mode="completed_or_created"):
+    """读取滴答本地任务库（只读），按 dida_time_mode 生成记录：
+    - completed_or_created（默认）：已完成任务按完成时间、未完成任务按创建时间归期（每任务最多一条）
+    - completed：只取已完成任务，按完成时间归期
+    - created：所有未删除任务按创建时间归期
+    - due：有到期时间的任务按到期时间归期
+    """
+    if not os.path.isfile(db_path):
+        return []
+    mode = time_mode if time_mode in DIDA_TIME_MODES else "completed_or_created"
+    try:
+        conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True, timeout=10)
+        try:
+            proj_map = {r[0]: (r[1] or "") for r in conn.execute("SELECT ZENTITYID, ZNAME FROM ZTTPROJECT")}
+            rows = conn.execute(
+                "SELECT ZENTITYID, ZTITLE, ZCONTENT, ZDEZCRIPTION, ZSTRINGOFTAGS, "
+                "ZCREATIONDATE, ZCOMPLETIONDATE, ZSTARTDATE, ZSTATUS FROM ZTTTASK "
+                "WHERE ZDELETIONSTATUS = 0 AND (ZSTATUS IS NULL OR ZSTATUS != -1)"
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        log("读取滴答任务数据库失败 %s：%s" % (db_path, e))
+        return []
+
+    out = []
+    for eid, title, content, desc, tags, c_v, comp_v, due_v, status in rows:
+        title = re.sub(r"\s+", " ", (title or "")).strip()
+        if not title:
+            continue
+        c_ts, comp_ts, due_ts = _cd_ts(c_v), _cd_ts(comp_v), _cd_ts(due_v)
+        if mode == "created":
+            at, state_label = c_ts, "新建/未完成任务"
+        elif mode == "completed":
+            at, state_label = comp_ts, "已完成"
+        elif mode == "due":
+            at, state_label = due_ts, "到期事项"
+        else:
+            if comp_ts:
+                at, state_label = comp_ts, "已完成"
+            else:
+                at, state_label = c_ts, "待办（按创建时间）"
+        if not at:
+            continue
+        proj = proj_map.get(eid) or ""
+        note = (content or desc or "").strip()
+        note = re.sub(r"\s+", " ", note)[:300]
+        if isinstance(tags, list):
+            tag_str = " ".join("#" + str(t).strip() for t in tags if str(t).strip())
+        elif tags and isinstance(tags, str):
+            tag_str = tags if tags.startswith("#") else " ".join("#" + t for t in re.split(r"[,，\s]+", tags) if t)
+        else:
+            tag_str = ""
+        meta = "状态：%s" % state_label + ("｜清单：%s" % proj if proj else "")
+        if tag_str:
+            meta += "｜标签：%s" % tag_str
+        ab = meta + ("｜备注：%s" % note if note else "")
+        out.append({
+            "id": "dida-%s" % (eid or hashlib_sha1_short(title + str(at))),
+            "at": at,
+            "t": title,
+            "ab": ab,
+            "au": proj or "滴答清单",
+            "kind": "任务",
+            "u": DIDA_WEB_URL,
+            "_plat": "dida",
+            "_is_task": True,
+        })
+    return out
+
+
+def hashlib_sha1_short(s):
+    import hashlib
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()[:10]
+
+
+# --------------------------------------------------------------------------
+# AI 对话记录数据源（WorkBuddy 本地 JSONL 直读 + 豆包本地导出快照 JSON）
+# --------------------------------------------------------------------------
+
+def _clean_chat_text(t):
+    if not t:
+        return ""
+    t = re.sub(r"<system-reminder.*?</system-reminder>", "", t, flags=re.S)
+    t = re.sub(r"</?user_query>", "", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+def _content_text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for b in content:
+            if isinstance(b, dict) and b.get("type") in ("text", "input_text", "output_text"):
+                txt = b.get("text")
+                if isinstance(txt, str):
+                    out.append(txt)
+        return "\n".join(out).strip()
+    return ""
+
+
+def _chat_excerpt(user_texts, bot_texts, header=""):
+    us = [re.sub(r"\s+", " ", x).strip() for x in user_texts if (x or "").strip()]
+    bs = [re.sub(r"\s+", " ", x).strip() for x in bot_texts if (x or "").strip()]
+    u_part = "；".join(u[:180] for u in us[:8])
+    if len(us) > 8:
+        u_part += " …（另有 %d 条提问）" % (len(us) - 8)
+    b_part = "；".join(b[:240] for b in bs[:3])
+    parts = [header] if header else []
+    if u_part:
+        parts.append("提问：" + u_part)
+    if b_part:
+        parts.append("AI回答：" + b_part)
+    return "｜".join(parts)[:1400]
+
+
+def resolve_doubao_dir(cfg, args=None):
+    p = ""
+    if args is not None:
+        p = (getattr(args, "doubao_dir", None) or "").strip()
+    if not p:
+        p = (cfg.get("doubao_dir") or "").strip()
+    if p:
+        if args is not None and (getattr(args, "doubao_dir", None) or "").strip() and os.path.isabs(os.path.expanduser(p)):
+            return expand(p)
+        return _resolve_cfg_path(cfg, p)
+    return os.path.join(cfg["workdir"], "data", "doubao")
+
+
+def resolve_workbuddy_dir(cfg, args=None):
+    p = ""
+    if args is not None:
+        p = (getattr(args, "workbuddy_dir", None) or "").strip()
+    if not p:
+        p = (cfg.get("workbuddy_dir") or "").strip()
+    if p:
+        return expand(p)
+    return os.path.join(os.path.expanduser("~"), ".workbuddy")
+
+
+def should_include_chats(cfg, args=None):
+    if args is not None:
+        if getattr(args, "no_chats", False):
+            return False
+        if getattr(args, "with_chats", False):
+            return True
+    return bool(cfg.get("include_chats", True))
+
+
+def load_workbuddy_records(wb_dir, cache_path=None):
+    """直接读 WorkBuddy 原始会话目录 projects/*/*.jsonl 与 workbuddy.db 标题表。
+    用基于 (mtime, size) 的文件级索引缓存加速重复运行（只缓存 user/assistant 纯文本，不缓存工具输出）。"""
+    if not os.path.isdir(wb_dir):
+        return []
+
+    title_map = {}
+    db_path = os.path.join(wb_dir, "workbuddy.db")
+    if os.path.isfile(db_path):
+        try:
+            conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True, timeout=5)
+            try:
+                for sid, title, ctitle in conn.execute("SELECT id, title, custom_title FROM sessions"):
+                    title_map[sid] = (ctitle or title or "").strip()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    cache = {"files": {}}
+    if cache_path and os.path.isfile(cache_path):
+        try:
+            cache = json.load(open(cache_path, encoding="utf-8"))
+            if not isinstance(cache.get("files"), dict):
+                cache = {"files": {}}
+        except Exception:
+            cache = {"files": {}}
+
+    files_map = {}
+    jsonl_files = glob.glob(os.path.join(wb_dir, "projects", "*", "*.jsonl"))
+    dirty = False
+    for path in jsonl_files:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        ent = cache["files"].get(path)
+        if ent and ent.get("mtime") == st.st_mtime and ent.get("size") == st.st_size:
+            files_map[path] = ent.get("msgs") or []
+            continue
+        proj = os.path.basename(os.path.dirname(path))
+        file_sid = os.path.splitext(os.path.basename(path))[0]
+        msgs = []
+        try:
+            with open(path, "rb") as fh:
+                for raw in fh:
+                    if b'"role"' not in raw or b'"message"' not in raw:
+                        continue
+                    try:
+                        o = json.loads(raw)
+                    except Exception:
+                        continue
+                    if o.get("type") != "message" or o.get("role") not in ("user", "assistant"):
+                        continue
+                    ts = o.get("timestamp")
+                    if not isinstance(ts, (int, float)):
+                        continue
+                    body = _clean_chat_text(_content_text_of(o.get("content")))[:600]
+                    if body:
+                        msgs.append([int(ts), o["role"], body, str(o.get("sessionId") or file_sid)])
+        except OSError:
+            continue
+        cache["files"][path] = {"mtime": st.st_mtime, "size": st.st_size, "msgs": msgs}
+        files_map[path] = msgs
+        dirty = True
+
+    stale = [k for k in cache["files"] if k not in files_map]
+    if stale:
+        for k in stale:
+            cache["files"].pop(k, None)
+        dirty = True
+
+    if dirty and cache_path:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp = cache_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+
+    # 按（会话 × 本地自然日）聚合成片段记录
+    buckets = {}
+    for path, msgs in files_map.items():
+        proj = os.path.basename(os.path.dirname(path))
+        for m in msgs:
+            ts_ms, role, text = m[0], m[1], m[2]
+            sid = m[3] if len(m) > 3 and m[3] else os.path.splitext(os.path.basename(path))[0]
+            day = datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d")
+            b = buckets.setdefault((day, sid), {"project": proj, "msgs": []})
+            b["msgs"].append((ts_ms, role, text))
+
+    out = []
+    for (day, sid), b in sorted(buckets.items()):
+        msgs = sorted(b["msgs"], key=lambda m: m[0])
+        if not msgs:
+            continue
+        us = [m[2] for m in msgs if m[1] == "user"]
+        bs = [m[2] for m in msgs if m[1] == "assistant"]
+        title = title_map.get(sid) or (us[0][:24] if us else "(无标题会话)")
+        header = "项目：%s｜当日 %d 问 %d 答" % (b["project"], len(us), len(bs))
+        out.append({
+            "id": "wb-%s-%s" % (sid[:12], day),
+            "at": int(msgs[-1][0] / 1000),
+            "t": title,
+            "ab": _chat_excerpt(us, bs, header),
+            "au": "我",
+            "kind": "对话",
+            "u": "workbuddy://chat/%s" % sid,
+            "_plat": "workbuddy",
+            "_is_chat": True,
+        })
+    return out
+
+
+def load_doubao_records(doubao_dir):
+    """读取 doubao_dir 下按自然日分片的豆包会话快照（YYYY-MM-DD.json）。"""
+    if not os.path.isdir(doubao_dir):
+        return []
+    out = []
+    for fn in sorted(os.listdir(doubao_dir)):
+        if not re.match(r"^\d{4}-\d{2}-\d{2}\.json$", fn):
+            continue
+        try:
+            data = json.load(open(os.path.join(doubao_dir, fn), encoding="utf-8"))
+        except Exception:
+            continue
+        for s in (data or {}).get("sessions") or []:
+            at = s.get("at")
+            if not at:
+                continue
+            title = (s.get("title") or "").strip() or "豆包会话"
+            us, bs = s.get("user_msgs") or [], s.get("bot_msgs") or []
+            header = "%s｜当日 %d 条提问" % (s.get("project") or "豆包会话", len(us)) if s.get("project") else "豆包会话｜当日 %d 条提问" % len(us)
+            out.append({
+                "id": "doubao-%s-%s" % (s.get("session_id") or "x", fn[:10]),
+                "at": int(at),
+                "t": title,
+                "ab": _chat_excerpt(us, bs, header),
+                "au": "我",
+                "kind": "对话",
+                "u": s.get("url") or ("https://www.doubao.com/chat/%s" % s.get("session_id") if s.get("session_id") else ""),
+                "_plat": "doubao",
+                "_is_chat": True,
+            })
+    return out
+
+
+def _any_ts_to_epoch(v):
+    if isinstance(v, (int, float)):
+        return int(v / 1000) if v > 1e11 else int(v)
+    if not v:
+        return None
+    s = str(v).strip()
+    if s.isdigit():
+        n = int(s)
+        return int(n / 1000) if n > 1e11 else n
+    return _iso_to_ts(s)
+
+
+def _extract_import_conversations(obj, default_title="", default_sid=""):
+    """把豆包消息接口导出（turns/messages）或 WorkBuddy 导出（transcript）统一解析成会话消息列表。"""
+    convs = []
+    if isinstance(obj, list):
+        for item in obj:
+            convs.extend(_extract_import_conversations(item, default_title, default_sid))
+        return convs
+    if not isinstance(obj, dict):
+        return convs
+    if isinstance(obj.get("conversations"), list):
+        for c in obj["conversations"]:
+            convs.extend(_extract_import_conversations(c, default_title, default_sid))
+        return convs
+
+    meta = obj.get("conversation") if isinstance(obj.get("conversation"), dict) else {}
+    cid = str(obj.get("conversation_id") or obj.get("session_id") or meta.get("id") or meta.get("conversation_id") or default_sid or default_title or "conv")
+    title = obj.get("title") or meta.get("title") or default_title or cid
+    project = obj.get("project_name") or obj.get("project") or ""
+
+    msgs = []
+    if isinstance(obj.get("transcript"), list):
+        # WorkBuddy 每日导出格式：date + HH:MM
+        day = obj.get("date") or ""
+        for t in obj["transcript"]:
+            role = t.get("role")
+            text = _clean_chat_text(t.get("text") or "")
+            ts = _any_ts_to_epoch("%sT%s:00+08:00" % (day, t.get("t") or "12:00")) if day else _any_ts_to_epoch(t.get("ts"))
+            if role in ("user", "assistant") and text and ts:
+                msgs.append((ts, role, text))
+    elif isinstance(obj.get("messages"), list) and not obj.get("turns"):
+        for m in obj["messages"]:
+            role = m.get("role")
+            text = _clean_chat_text(_content_text_of(m.get("content")) or m.get("text") or "")
+            ts = _any_ts_to_epoch(m.get("created_at") or m.get("timestamp") or m.get("ts"))
+            if role in ("user", "assistant") and text and ts:
+                msgs.append((ts, role, text))
+    else:
+        for turn in (obj.get("turns") or []):
+            t_fallback = turn.get("started_at")
+            for item in (turn.get("items") or []):
+                if item.get("type") and item.get("type") != "message":
+                    continue
+                role = item.get("role")
+                text = _clean_chat_text(_content_text_of(item.get("content")) or item.get("text") or "")
+                if text.startswith('{"entities"'):
+                    try:
+                        text = _clean_chat_text(str(json.loads(text).get("text") or ""))
+                    except Exception:
+                        pass
+                ts = _any_ts_to_epoch(item.get("created_at") or t_fallback)
+                if role in ("user", "assistant") and text and ts:
+                    msgs.append((ts, role, text))
+    if msgs:
+        convs.append({"session_id": cid, "title": str(title), "project": str(project or ""), "msgs": msgs})
+    return convs
+
+
+def _merge_chat_sessions_into_day_files(imported_convs, out_dir, agent_label="豆包"):
+    """把导入的会话消息按本地自然日合并进 out_dir/YYYY-MM-DD.json（去重、原子写入）。返回受影响日期数与消息条数。"""
+    os.makedirs(out_dir, exist_ok=True)
+    by_day_conv = {}
+    for c in imported_convs:
+        by_day = {}
+        for ts, role, text in c["msgs"]:
+            d = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+            by_day.setdefault(d, []).append((ts, role, text))
+        for d, items in by_day.items():
+            items.sort(key=lambda x: x[0])
+            slot = by_day_conv.setdefault(d, {}).setdefault(c["session_id"], {
+                "session_id": c["session_id"], "title": c["title"], "project": c["project"],
+                "url": ("https://www.doubao.com/chat/%s" % c["session_id"] if c["session_id"].isdigit() else ""),
+                "at": 0, "user_msgs": [], "bot_msgs": [], "_msg_keys": set(),
+            })
+            if c["title"] and (slot["title"] in ("", slot["session_id"]) or len(c["title"]) > 4):
+                slot["title"] = c["title"]
+            if c["project"]:
+                slot["project"] = c["project"]
+            for ts, role, text in items:
+                k = (role, text)
+                if k in slot["_msg_keys"]:
+                    continue
+                slot["_msg_keys"].add(k)
+                if role == "user":
+                    slot["user_msgs"].append(text[:600])
+                else:
+                    slot["bot_msgs"].append(text[:800])
+                slot["at"] = max(slot["at"], ts)
+
+    touched = 0
+    added_msgs = 0
+    for d, cmap in sorted(by_day_conv.items()):
+        fp = os.path.join(out_dir, d + ".json")
+        existing = []
+        if os.path.isfile(fp):
+            try:
+                existing = (json.load(open(fp, encoding="utf-8")) or {}).get("sessions") or []
+            except Exception:
+                existing = []
+        merged = {}
+        for s in existing:
+            sid = s.get("session_id") or s.get("title") or ""
+            slot = dict(s)
+            slot["_msg_keys"] = {("user", t) for t in (s.get("user_msgs") or [])} | {("assistant", t) for t in (s.get("bot_msgs") or [])}
+            merged[sid] = slot
+        for sid, inc in cmap.items():
+            if sid not in merged:
+                inc.pop("_msg_keys", None)
+                merged[sid] = inc
+                added_msgs += len(inc["user_msgs"]) + len(inc["bot_msgs"])
+            else:
+                slot = merged[sid]
+                before = len(slot.get("user_msgs") or []) + len(slot.get("bot_msgs") or [])
+                for t in inc["user_msgs"]:
+                    if ("user", t) not in slot["_msg_keys"]:
+                        slot["_msg_keys"].add(("user", t))
+                        slot.setdefault("user_msgs", []).append(t)
+                for t in inc["bot_msgs"]:
+                    if ("assistant", t) not in slot["_msg_keys"]:
+                        slot["_msg_keys"].add(("assistant", t))
+                        slot.setdefault("bot_msgs", []).append(t)
+                slot["at"] = max(int(slot.get("at") or 0), int(inc["at"]))
+                if not slot.get("url") and inc.get("url"):
+                    slot["url"] = inc["url"]
+                if inc.get("title"):
+                    slot["title"] = inc["title"]
+                if inc.get("project"):
+                    slot["project"] = inc["project"]
+                after = len(slot.get("user_msgs") or []) + len(slot.get("bot_msgs") or [])
+                added_msgs += max(0, after - before)
+                slot.pop("_msg_keys", None)
+        # 清理已有条目辅助键并排序
+        clean_sessions = []
+        for s in sorted(merged.values(), key=lambda x: x.get("at") or 0):
+            s.pop("_msg_keys", None)
+            clean_sessions.append(s)
+        payload = {"date": d, "agent": agent_label, "generated_at": datetime.now().isoformat(timespec="seconds"), "sessions": clean_sessions}
+        tmp = fp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, fp)
+        touched += 1
+    return touched, added_msgs
+
+
+def cmd_import_chats(args):
+    try:
+        cfg = load_config(args)
+    except SystemExit as e:
+        log(str(e))
+        return 1
+    out_dir = resolve_doubao_dir(cfg, args)
+    files = []
+    for p in args.paths:
+        ep = expand(p)
+        if os.path.isdir(ep):
+            for fn in sorted(os.listdir(ep)):
+                if fn.endswith(".json") and fn != "latest.json":
+                    files.append(os.path.join(ep, fn))
+        elif os.path.isfile(ep):
+            files.append(ep)
+        else:
+            log("路径不存在，已跳过：%s" % p)
+    if not files:
+        log("未找到可导入的 JSON 文件。用法：insight import-chats <json文件或目录> [--doubao-dir 目录]")
+        return 1
+    convs = []
+    for fp in files:
+        try:
+            obj = json.load(open(fp, encoding="utf-8"))
+        except Exception as e:
+            log("解析 JSON 失败 %s：%s" % (fp, e))
+            continue
+        base = os.path.splitext(os.path.basename(fp))[0]
+        convs.extend(_extract_import_conversations(obj, default_title="" if re.match(r"^\d{4}-\d{2}-\d{2}$", base) else base, default_sid=base))
+    if not convs:
+        log("未在输入文件中解析到有效的对话消息（支持含 turns/messages 的 JSON 对象或数组）。")
+        return 1
+    touched, added = _merge_chat_sessions_into_day_files(convs, out_dir)
+    log("豆包对话导入完成：解析到 %d 个会话批次，写入/合并 %d 个按日分片（新增去重后消息约 %d 条）。" % (len(convs), touched, added))
+    log("快照目录：%s（insight 默认自动读取此目录下的 YYYY-MM-DD.json）" % out_dir)
+    return 0
+
+
 def url_of(r, plat="toutiao"):
     if r.get("u"):
         return r["u"]
@@ -500,21 +1069,57 @@ def build_ops(cfg, args=None):
     inc_notes = should_include_notes(cfg, args)
     notes_db = resolve_notes_db(cfg, args)
     ntf = cfg.get("notes_time_field") or "created_at"
+
+    inc_dida = should_include_dida(cfg, args)
+    dida_db = resolve_dida_db(cfg, args)
+    dida_mode = cfg.get("dida_time_mode") or "completed_or_created"
+    if args is not None and getattr(args, "dida_time_mode", None):
+        dida_mode = args.dida_time_mode
+
+    inc_chats = should_include_chats(cfg, args)
+    inc_doubao = inc_chats and bool(cfg.get("include_doubao", True)) and not getattr(args, "no_doubao", False)
+    inc_wb = inc_chats and bool(cfg.get("include_workbuddy", True)) and not getattr(args, "no_workbuddy", False)
+    doubao_dir = resolve_doubao_dir(cfg, args)
+    wb_dir = resolve_workbuddy_dir(cfg, args)
+    wb_cache_path = os.path.join(cfg["workdir"], "data", "workbuddy_index.json")
+
     cache = {}
 
     def _combined(_wd):
         if "merged" not in cache:
-            favs = load_merged_records(cfg["data_dir"])
-            notes = []
+            merged = list(load_merged_records(cfg["data_dir"]))
             if inc_notes:
                 if os.path.isfile(notes_db):
-                    notes = load_notea_records(notes_db, ntf)
+                    merged.extend(load_notea_records(notes_db, ntf))
                 else:
-                    log("提示：已开启笔记数据源（include_notes=true），但未找到 notea 数据库文件 %s；本次只使用收藏数据（可用 --notes-db 指定路径或 --no-notes 关闭提示）。" % notes_db)
-            cache["merged"] = favs + notes
+                    log("提示：已开启笔记数据源（include_notes=true），但未找到 notea 数据库文件 %s；本次跳过该来源（可用 --notes-db 指定路径或 --no-notes 关闭提示）。" % notes_db)
+            if inc_dida:
+                if os.path.isfile(dida_db):
+                    merged.extend(load_dida_records(dida_db, dida_mode))
+                else:
+                    log("提示：已开启滴答数据源（include_dida=true），但未找到滴答本地数据库 %s（可用 --dida-db 指定路径或 --no-dida 关闭）。" % dida_db)
+            if inc_doubao:
+                if os.path.isdir(doubao_dir):
+                    merged.extend(load_doubao_records(doubao_dir))
+                else:
+                    log("提示：已开启豆包对话数据源，但本地快照目录 %s 尚不存在（可先运行 insight import-chats <导出JSON路径> 导入）。" % doubao_dir)
+            if inc_wb:
+                if os.path.isdir(wb_dir):
+                    merged.extend(load_workbuddy_records(wb_dir, wb_cache_path))
+                else:
+                    log("提示：已开启 WorkBuddy 数据源，但未找到目录 %s（可用 --workbuddy-dir 指定或 --no-workbuddy 关闭）。" % wb_dir)
+            cache["merged"] = merged
         return list(cache["merged"])
 
-    plat_order = list(PLATFORM_ORDER) + (["notea"] if inc_notes else [])
+    plat_order = list(PLATFORM_ORDER)
+    if inc_notes:
+        plat_order.append("notea")
+    if inc_dida:
+        plat_order.append("dida")
+    if inc_doubao:
+        plat_order.append("doubao")
+    if inc_wb:
+        plat_order.append("workbuddy")
     return {
         "load_merged_records": _combined,
         "kind_of": kind_of,
@@ -602,7 +1207,41 @@ def cmd_status(args):
     else:
         log("  - %s" % n_range)
     if inc_notes and n_total is not None:
-        log("收藏 + 笔记默认合计：%d 条（生成某个周期时只取该周期内的两类内容合并分析）" % (total + n_total))
+        log("全库总条数（不限周期）：%d（生成某个周期时只取该周期内开启来源的记录合并分析）" % (total + n_total))
+
+    # 滴答清单数据源概况
+    inc_dida = bool(cfg.get("include_dida", True))
+    dida_db = resolve_dida_db(cfg)
+    dmode = cfg.get("dida_time_mode") or "completed_or_created"
+    log("\n滴答清单数据源（include_dida=%s，dida_time_mode=%s）：" % ("true" if inc_dida else "false", dmode))
+    log("  - 本地数据库：%s（%s）" % (dida_db, "存在" if os.path.isfile(dida_db) else "未找到"))
+    if os.path.isfile(dida_db):
+        try:
+            cdb = sqlite3.connect(Path(dida_db).as_uri() + "?mode=ro", uri=True, timeout=5)
+            try:
+                n_tasks = cdb.execute("SELECT COUNT(*) FROM ZTTTASK WHERE ZDELETIONSTATUS=0 AND (ZSTATUS IS NULL OR ZSTATUS != -1)").fetchone()[0]
+                n_comp = cdb.execute("SELECT COUNT(*) FROM ZTTTASK WHERE ZDELETIONSTATUS=0 AND ZCOMPLETIONDATE IS NOT NULL").fetchone()[0]
+            finally:
+                cdb.close()
+            log("  - 本地有效任务：%d 条（其中已完成 %d 条）" % (n_tasks, n_comp))
+        except Exception as e:
+            log("  - 读取统计失败：%s" % e)
+
+    # AI 对话记录数据源概况
+    inc_chats = bool(cfg.get("include_chats", True))
+    log("\nAI 对话记录数据源（include_chats=%s）：" % ("true" if inc_chats else "false"))
+    doubao_dir = resolve_doubao_dir(cfg)
+    d_recs = load_doubao_records(doubao_dir) if os.path.isdir(doubao_dir) else []
+    log("  - 豆包对话（include_doubao=%s）：%s（存在 %s）｜ 本地已聚合片段 %d 条，时间范围 %s" % (
+        "true" if cfg.get("include_doubao", True) else "false",
+        doubao_dir, "是" if os.path.isdir(doubao_dir) else "否", len(d_recs), _fmt_ts_range(d_recs)))
+    if not os.path.isdir(doubao_dir):
+        log("    提示：豆包本地库为加密数据库，先用 insight import-chats <JSON路径> 导入导出快照即可自动纳入。")
+    wb_dir = resolve_workbuddy_dir(cfg)
+    wb_recs = load_workbuddy_records(wb_dir, os.path.join(cfg["workdir"], "data", "workbuddy_index.json")) if os.path.isdir(wb_dir) else []
+    log("  - WorkBuddy（include_workbuddy=%s）：%s（存在 %s）｜ 按会话×天聚合片段 %d 条，时间范围 %s" % (
+        "true" if cfg.get("include_workbuddy", True) else "false",
+        wb_dir, "是" if os.path.isdir(wb_dir) else "否", len(wb_recs), _fmt_ts_range(wb_recs)))
     log("本地输出目录：%s" % os.path.join(cfg["workdir"], "out", "insights"))
     out_dir = os.path.join(cfg["workdir"], "out", "insights")
     local_md = sorted(f for f in os.listdir(out_dir) if f.endswith(".md")) if os.path.isdir(out_dir) else []
@@ -634,6 +1273,12 @@ def _print_config_summary(cfg):
         cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at"))
     log("  notes_db（笔记数据库）：%s%s" % (
         resolve_notes_db(cfg), "" if os.path.isfile(resolve_notes_db(cfg)) else "（文件不存在）"))
+    log("  滴答清单：include_dida=%s ｜ dida_time_mode=%s ｜ 库=%s" % (
+        cfg.get("include_dida", True), cfg.get("dida_time_mode") or "completed_or_created", resolve_dida_db(cfg)))
+    log("  AI 对话：include_chats=%s（豆包=%s，WorkBuddy=%s）" % (
+        cfg.get("include_chats", True), cfg.get("include_doubao", True), cfg.get("include_workbuddy", True)))
+    log("  豆包快照目录：%s" % resolve_doubao_dir(cfg))
+    log("  WorkBuddy 目录：%s" % resolve_workbuddy_dir(cfg))
     log("  workdir（输出与状态目录）：%s" % cfg["workdir"])
     log("  ai.provider（模型通道）：%s" % aicfg.get("provider"))
     log("  ai.model（指定模型，留空用默认）：%s" % (aicfg.get("model") or "（默认）"))
@@ -696,6 +1341,37 @@ def cmd_config(args):
             return 1
         raw["notes_time_field"] = tf
         changed.append("notes_time_field=%s" % tf)
+
+    for attr, key in (
+        ("include_dida", "include_dida"), ("include_chats", "include_chats"),
+        ("include_doubao", "include_doubao"), ("include_workbuddy", "include_workbuddy"),
+    ):
+        v = getattr(args, attr, None)
+        if v is not None:
+            try:
+                bv = _parse_bool_str(v)
+            except ValueError as e:
+                log(str(e))
+                return 1
+            raw[key] = bv
+            changed.append("%s=%s" % (key, "true" if bv else "false"))
+    for attr, key, empty_hint in (
+        ("set_dida_db", "dida_db", "（默认自动定位 TickTick 本地库）"),
+        ("set_doubao_dir", "doubao_dir", "（默认 <workdir>/data/doubao）"),
+        ("set_workbuddy_dir", "workbuddy_dir", "（默认 ~/.workbuddy）"),
+    ):
+        v = getattr(args, attr, None)
+        if v is not None:
+            v = v.strip()
+            raw[key] = expand(v) if v else ""
+            changed.append("%s=%s" % (key, raw[key] or empty_hint))
+    if getattr(args, "dida_time_mode", None):
+        dm = args.dida_time_mode.strip()
+        if dm not in DIDA_TIME_MODES:
+            log("dida_time_mode 只支持：%s" % " / ".join(DIDA_TIME_MODES))
+            return 1
+        raw["dida_time_mode"] = dm
+        changed.append("dida_time_mode=%s" % dm)
 
     if changed:
         _atomic_write_json(cfg_path, raw)
@@ -810,6 +1486,46 @@ def _menu_notes(cfg):
             pass
 
 
+def _menu_extra_sources(cfg):
+    while True:
+        log("\n【滴答清单与 AI 对话数据源】")
+        log("  当前：滴答=%s（时间口径 %s）｜ 对话=%s（豆包=%s，WorkBuddy=%s）" % (
+            cfg.get("include_dida", True), cfg.get("dida_time_mode") or "completed_or_created",
+            cfg.get("include_chats", True), cfg.get("include_doubao", True), cfg.get("include_workbuddy", True)))
+        log("  1. 开关滴答清单（include_dida）")
+        log("  2. 切换滴答时间口径（completed_or_created 完成优先/创建兜底 ｜ completed 仅完成 ｜ created 仅创建 ｜ due 按到期日）")
+        log("  3. 开关全部 AI 对话记录（include_chats：豆包 + WorkBuddy）")
+        log("  4. 单独开关豆包对话（include_doubao）")
+        log("  5. 单独开关 WorkBuddy 对话（include_workbuddy）")
+        log("  6. 导入豆包对话 JSON 到本地快照目录（import-chats）")
+        log("  0. 返回配置菜单")
+        c = _ask("请选择 [0-6]: ", "0")
+        if c is None or c == "0":
+            return
+        if c == "1":
+            main(["config", "--include-dida", "false" if cfg.get("include_dida", True) else "true"])
+        elif c == "2":
+            dm = _ask("输入口径（%s）：" % "/".join(DIDA_TIME_MODES))
+            if dm:
+                main(["config", "--dida-time-mode", dm])
+        elif c == "3":
+            main(["config", "--include-chats", "false" if cfg.get("include_chats", True) else "true"])
+        elif c == "4":
+            main(["config", "--include-doubao", "false" if cfg.get("include_doubao", True) else "true"])
+        elif c == "5":
+            main(["config", "--include-workbuddy", "false" if cfg.get("include_workbuddy", True) else "true"])
+        elif c == "6":
+            p = _ask("输入豆包对话 JSON 文件路径（取消输入 cancel）：")
+            if p and p.lower() != "cancel":
+                main(["import-chats", p])
+        else:
+            log("无效选项。")
+        try:
+            cfg = load_config(NS_FOR_REPL)
+        except SystemExit:
+            pass
+
+
 def _menu_config(cfg):
     while True:
         log("\n【模型与同步配置】")
@@ -819,8 +1535,9 @@ def _menu_config(cfg):
         log("  4. 检查语雀知识库连通性")
         log("  5. 修改默认收藏数据源目录（data_dir）")
         log("  6. 设置语雀小记（笔记）数据源（开关 / 时间字段 / 库路径）")
+        log("  7. 设置滴答清单与 AI 对话数据源（开关 / 时间口径 / 导入豆包 JSON）")
         log("  0. 返回主菜单")
-        c = _ask("请选择 [0-6]: ", "0")
+        c = _ask("请选择 [0-7]: ", "0")
         if c is None or c == "0":
             return
         if c == "1":
@@ -844,6 +1561,8 @@ def _menu_config(cfg):
                 main(["config", "--data-dir", d])
         elif c == "6":
             _menu_notes(cfg)
+        elif c == "7":
+            _menu_extra_sources(cfg)
         else:
             log("无效选项。")
         try:
@@ -873,10 +1592,13 @@ def run_repl():
         aicfg = cfg.get("ai") or {}
         au = aicfg.get("auto_upload", True)
         log("\n===============================")
-        log("insight · 收藏洞察")
-        log("模型通道：%s ｜ 生成后自动上传：%s ｜ 笔记小记：%s" % (
-            aicfg.get("provider"), "开" if au else "关", "纳入" if cfg.get("include_notes", True) else "不纳入"))
-        log("数据源：收藏 %s ＋ 笔记 %s" % (cfg["data_dir"], resolve_notes_db(cfg)))
+        log("insight · 多源洞察")
+        log("模型：%s ｜ 自动上传：%s ｜ 笔记：%s ｜ 滴答：%s ｜ 对话：%s" % (
+            aicfg.get("provider"), "开" if au else "关",
+            "开" if cfg.get("include_notes", True) else "关",
+            "开" if cfg.get("include_dida", True) else "关",
+            "开" if cfg.get("include_chats", True) else "关"))
+        log("收藏源：%s" % cfg["data_dir"])
         log("===============================")
         menu = [
             ("1", "本月洞察（本月截至今天）", ["--monthly", "--date", "today"]),
@@ -891,6 +1613,7 @@ def run_repl():
             ("10", "预检本期与上传计划（--dry-run，不调模型、不写线上）", ["--monthly", "--date", "today", "--dry-run"]),
             ("11", "查看数据源与同步状态（status）", "status"),
             ("12", "模型通道与同步配置", "config"),
+            ("13", "导入豆包对话 JSON 到本地快照（import-chats）", "import-chats"),
             ("0", "退出", None),
         ]
         for num, label, spec in menu:
@@ -898,7 +1621,7 @@ def run_repl():
             if isinstance(spec, list) and au and not any(x in spec for x in ("--local", "--upload-only", "--dry-run")):
                 extra = "（生成后自动同步知识库）"
             log("  %2s. %s%s" % (num, label, extra))
-        c = _ask("\n请选择 [0-12]: ", "0")
+        c = _ask("\n请选择 [0-13]: ", "0")
         if c is None or c in ("0", "exit"):
             log("再见。")
             return 0
@@ -916,6 +1639,11 @@ def run_repl():
             continue
         if spec == "config":
             _menu_config(cfg)
+            continue
+        if spec == "import-chats":
+            paths = _ask("输入豆包对话 JSON 文件或目录路径（多个用空格分隔）：")
+            if paths:
+                main(["import-chats"] + paths.split())
             continue
         argv = list(spec)
         log("\n$ insight %s" % " ".join(shlex.quote(a) for a in argv))
@@ -1017,6 +1745,19 @@ def build_parser():
                     help="本次只用收藏数据，不纳入语雀小记笔记（覆盖 include_notes=true）")
     ins.add_argument("--notes-db", default=None, metavar="路径",
                      help="单次指定 notea 的 SQLite 数据库文件路径（默认读 config.json notes_db 或自动定位 ~/.notea/data/notea.db）")
+    dg = ins.add_mutually_exclusive_group()
+    dg.add_argument("--with-dida", action="store_true", dest="with_dida", default=False, help="本次强制纳入滴答清单任务")
+    dg.add_argument("--no-dida", action="store_true", dest="no_dida", default=False, help="本次不纳入滴答清单任务")
+    ins.add_argument("--dida-db", default=None, metavar="路径", help="单次指定滴答本地 CoreData 数据库文件路径")
+    ins.add_argument("--dida-time-mode", choices=DIDA_TIME_MODES, default=None,
+                     help="滴答任务归期口径：completed_or_created（默认，已完成按完成时间、未完成按创建时间）/ completed / created / due")
+    cg = ins.add_mutually_exclusive_group()
+    cg.add_argument("--with-chats", action="store_true", dest="with_chats", default=False, help="本次强制纳入 AI 对话记录（豆包 + WorkBuddy）")
+    cg.add_argument("--no-chats", action="store_true", dest="no_chats", default=False, help="本次不纳入任何 AI 对话记录")
+    ins.add_argument("--no-doubao", action="store_true", dest="no_doubao", default=False, help="本次不纳入豆包对话（其他对话源不受影响）")
+    ins.add_argument("--no-workbuddy", action="store_true", dest="no_workbuddy", default=False, help="本次不纳入 WorkBuddy 对话")
+    ins.add_argument("--doubao-dir", default=None, metavar="目录", help="单次指定豆包对话快照目录（YYYY-MM-DD.json）")
+    ins.add_argument("--workbuddy-dir", default=None, metavar="目录", help="单次指定 WorkBuddy 根目录（含 projects/ 与 workbuddy.db）")
     ins.set_defaults(func=cmd_run)
 
     c = sub.add_parser("config", help="查看或修改配置（模型通道、自动上传开关、数据源目录）及连通性检查")
@@ -1033,8 +1774,23 @@ def build_parser():
                    help="设置 notea.db 数据库文件路径并写入 config.json（传 \"\" 恢复自动定位 ~/.notea/data/notea.db）")
     c.add_argument("--notes-time-field", metavar="created_at|updated_at", default=None,
                    help="笔记按哪个时间归入洞察周期：created_at（创建时间，默认，与收藏时间口径一致）或 updated_at（最后更新时间）")
+    c.add_argument("--include-dida", metavar="true|false", default=None, help="设置默认是否纳入滴答清单任务")
+    c.add_argument("--dida-db", dest="set_dida_db", metavar="路径", default=None, help="设置滴答本地数据库文件路径（传 \"\" 恢复默认）")
+    c.add_argument("--dida-time-mode", metavar="completed_or_created|completed|created|due", default=None,
+                   help="设置滴答任务归入周期的时间口径（默认 completed_or_created）")
+    c.add_argument("--include-chats", metavar="true|false", default=None, help="设置默认是否纳入 AI 对话记录（豆包 + WorkBuddy）")
+    c.add_argument("--include-doubao", metavar="true|false", default=None, help="设置默认是否纳入豆包对话快照")
+    c.add_argument("--include-workbuddy", metavar="true|false", default=None, help="设置默认是否纳入 WorkBuddy 对话")
+    c.add_argument("--doubao-dir", dest="set_doubao_dir", metavar="目录", default=None, help="设置豆包对话快照目录（传 \"\" 恢复默认 <workdir>/data/doubao）")
+    c.add_argument("--workbuddy-dir", dest="set_workbuddy_dir", metavar="目录", default=None, help="设置 WorkBuddy 根目录（传 \"\" 恢复默认 ~/.workbuddy）")
     c.add_argument("--check", action="store_true", help="检查当前知识库目标接口连通性（语雀读取目录树测试）")
     c.set_defaults(func=cmd_config)
+
+    ic = sub.add_parser("import-chats", help="把豆包对话导出 JSON 导入到本地按日快照目录（YYYY-MM-DD.json）")
+    _add_common(ic, with_data_dir=False)
+    ic.add_argument("paths", nargs="+", metavar="JSON路径", help="豆包对话 JSON 文件或目录（可多个；支持 turns/messages 结构）")
+    ic.add_argument("--doubao-dir", default=None, metavar="目录", help="目标快照目录（默认 config.json doubao_dir 或 <workdir>/data/doubao）")
+    ic.set_defaults(func=cmd_import_chats)
 
     d = sub.add_parser("doctor", help="AI 模型通道自检（Codex CLI 登录、CodeBuddy CLI、API Key、Ollama）")
     _add_common(d)
@@ -1056,7 +1812,7 @@ def main(argv=None):
             return run_repl()
         build_parser().print_help()
         return 0
-    known_cmds = {"run", "generate", "g", "config", "doctor", "status", "sources", "info", "repl", "-h", "--help"}
+    known_cmds = {"run", "generate", "g", "config", "doctor", "status", "sources", "info", "repl", "import-chats", "-h", "--help"}
     if argv[0] not in known_cmds:
         # 支持直接 insight --daily ... 或 help
         if argv[0] == "insight":

@@ -1,12 +1,20 @@
 # insight —— 个人收藏 AI 总结与兴趣洞察 CLI
 
-`insight` 是一个独立运行的命令行工具，基于**同一时间周期内的收藏记录与个人笔记（语雀小记）**生成 **日度 / 周度 / 月度 / 年度** AI 洞察报告（Markdown + HTML 双格式），并可自动同步到语雀知识库对应的年份 / 月份目录下。
+`insight` 是一个独立运行的命令行工具，基于**同一时间周期内的多源个人记录**生成 **日度 / 周度 / 月度 / 年度** AI 洞察报告（Markdown + HTML 双格式），并可自动同步到语雀知识库对应的年份 / 月份目录下。
 
-收藏来源支持今日头条、知乎、小红书、B站；个人笔记来源支持 `notea`（语雀小记）本地 SQLite 数据文件。两类数据在同一周期内合并分析（上一周期基线也同步合并），报告包含：
+支持的数据来源（默认全部开启，可单独开关或指定路径）：
 
-- **核心兴趣主题聚类**：主题概括、兴趣信号、主题内平台分布，附真实收藏标题与链接；
+1. **外部收藏**：今日头条、知乎、小红书、B站（本地 JSON 数据文件）；
+2. **个人笔记**：`notea`（语雀小记）本地 SQLite 数据库（只读）；
+3. **滴答清单任务**：Mac 滴答清单客户端本地 CoreData SQLite 数据库（只读），区分已完成与待办任务；
+4. **AI 对话记录（豆包）**：本地按日快照目录 `<workdir>/data/doubao/YYYY-MM-DD.json`，通过 `insight import-chats` 导入或刷新；
+5. **AI 对话记录（WorkBuddy）**：本地 `~/.workbuddy/projects/*/*.jsonl` 原始会话日志（只读，自动增量索引缓存）。
+
+所有开启的数据源在同一周期内合并统计、合并送 AI 分析（上一周期基线也同步合并），形成「外部收藏输入 → AI 对话探讨 → 小记笔记沉淀 → 滴答任务行动」的完整观察视角。报告包含：
+
+- **核心兴趣主题聚类**：主题概括、兴趣信号、来源分布，附真实收藏标题与链接；
 - **兴趣迁移与环比变化**：与昨日 / 上周 / 上月 / 去年基线对比（新出现 / 升温 / 持续 / 降温）；
-- **跨来源交叉信号**：同一兴趣在多个平台同时出现、或外部收藏与本人笔记小记相互呼应的信号；
+- **跨来源交叉信号**：同一兴趣在多个来源同时出现、或外部收藏 / AI 对话 / 小记笔记 / 滴答行动相互呼应或断层的信号；
 - **值得重读的精选收藏、可执行行动清单、兴趣画像标签**；
 - **本地精确统计底稿**：渠道、类型、时段、活跃天数、作者 Top 榜——所有统计数字均由本地 Python 精确计算，不依赖模型估算。
 
@@ -86,19 +94,74 @@ JSON 文件可以是记录数组，也可以是 `{"items": [...]}` 结构。每�
 - **时间口径**：默认按 `created_at`（创建时间）归入日 / 周 / 月 / 年周期，与收藏的 `at` 时间戳口径完全一致（UTC ISO 时间自动转本地时区秒级时间戳）；也可配置 `notes_time_field: "updated_at"` 按最后更新时间归属。
 - **内容清洗**：直接解析语雀 Lake HTML，展开书签 / 链接卡片（提取标题与 URL）、代码块卡片（提取代码文本）与图片占位标记，去标签与 HTML 转义；首行前 48 字作为条目标题，全文纯文本作为摘要（`ab`），作者统一记为「我」，链接指向语雀小记页。纯空白小记自动忽略。
 - **统计与报告呈现**：合并后在「渠道构成」中作为独立渠道 **`小记`** 统计，在「内容类型」中作为 **`笔记`** 统计；AI 提示词明确区分「外部平台收藏」与「本人小记笔记」，并重点分析两者的内外呼应关系。`PROMPT_VERSION` 为 `insight-v3`，纳入笔记后缓存指纹自动更新，不会误用旧的纯收藏缓存。
-- **优雅降级与开关**：若未找到 `notea.db`（例如在未安装小记工具的机器上运行），仅打印一行提示并继续分析收藏，不报错中断；可用 `--no-notes` 单次关闭笔记来源，或用 `insight config --include-notes false` 持久关闭。
+- **优雅降级与开关**：若未找到 `notea.db`（例如在未安装小记工具的机器上运行），仅打印一行提示并继续分析其他来源，不报错中断；可用 `--no-notes` 单次关闭笔记来源，或用 `insight config --include-notes false` 持久关闭。
 
 ```bash
-insight --daily --date today                         # 今天收藏 + 今天小记一起分析（默认）
-insight --weekly --prev --no-notes                   # 只看上周收藏的洞察（本次关闭笔记）
-insight --monthly --with-notes                       # 本次强制包含笔记（即使 config 里关掉了）
+insight --daily --date today                         # 今天多源记录一起分析（默认）
+insight --weekly --prev --no-notes                   # 本次不纳入笔记
 insight --monthly --notes-db /path/to/notea.db       # 单次指定笔记 SQLite 文件路径
 insight config --include-notes true                  # 持久开启/关闭默认纳入笔记
 insight config --notes-time-field updated_at         # 改为按「最后更新时间」归入周期（created_at / updated_at）
 insight config --notes-db /path/to/notea.db          # 持久设置数据库路径（传 "" 恢复自动定位）
 ```
 
-`insight status` 会同时显示收藏与笔记数据库的状态（路径是否存在、库内小记总数与时间范围，以及默认合并的总条数）。
+### 滴答清单任务数据源（可选，默认开启）
+
+把你在**同一时间周期内完成或创建的滴答清单任务**与收藏、笔记一起纳入洞察，用来观察「看过的信息有没有真正转化为行动」：
+
+- **数据文件**：只读读取 Mac 滴答清单客户端的本地 CoreData SQLite 数据库（默认路径 `~/Library/Group Containers/75TY9UT8AY.com.TickTick.task.mac/OSXCoreDataObjC.storedata`），以 `sqlite3.connect(..., uri=True)` 的 `mode=ro` 打开，绝不修改数据库。
+- **路径解析顺序**：命令行 `--dida-db` > 配置文件 `dida_db` > 上述默认路径。若数据库不存在（如未安装 Mac 客户端），打印提示并自动跳过，不影响其他来源。
+- **读取字段**：任务表 `ZTTTASK` 的标题 `ZTITLE`、备注 `ZCONTENT`（空则回退 `ZDEZCRIPTION`）、标签 `ZSTRINGOFTAGS`、完成状态与时间戳，并通过 `ZTTPROJECT.ZENTITYID` 关联出所属清单名称（`ZNAME`）；已删除任务（`ZDELETIONSTATUS != 0`）与已归档隐藏任务（`ZSTATUS = -1`）自动排除。CoreData 时间戳（2001-01-01 起算秒数）自动加偏移换算为 Unix 秒，按本地时区归期。
+- **时间口径 `dida_time_mode`**（每个任务最多归入一个周期，避免重复统计）：
+
+| 取值 | 归属规则 |
+| --- | --- |
+| `completed_or_created`（默认） | 已完成任务按完成时间归入周期（标注 `状态：已完成`），未完成任务按创建时间归入周期（标注 `状态：待办（按创建时间）`） |
+| `completed` | 只统计已完成任务，按完成时间归期 |
+| `created` | 只统计新建任务，按创建时间归期 |
+| `due` | 按任务设定的开始/到期时间归期（未设日期的任务不计入） |
+
+- **统计与报告呈现**：在「渠道构成」中作为独立渠道 **`滴答`** 统计，在「内容类型」中作为 **`任务`** 统计；AI 提示词会区分已完成与待办任务，关注「收藏/对话/笔记中的想法是否在滴答里落地」。若本地库最近几天条数偏少，通常是 Mac 滴答客户端尚未后台同步，打开一次 Mac 滴答清单 App 即可刷新本地库。
+
+```bash
+insight --weekly --prev --dida-time-mode completed   # 上周洞察只看已完成的滴答任务
+insight --monthly --dida-time-mode due               # 本月按任务到期时间归期
+insight --monthly --no-dida                          # 本次关闭滴答来源
+insight config --include-dida false                  # 持久关闭滴答来源（true 重新开启）
+insight config --dida-time-mode completed_or_created # 持久设置时间口径
+insight config --dida-db /path/to/storedata          # 持久指定本地库路径（传 "" 恢复默认）
+```
+
+### AI 对话记录数据源：豆包与 WorkBuddy（可选，默认开启）
+
+把你与 AI 的对话也纳入同一周期洞察：提示词会明确区分 **「我的提问」**（反映你真实关心的问题与意图）与 **「AI 回答要点」**（反映 AI 给你的思路与结论），避免把 AI 生成内容误判成你本人的观点。两类对话都按 **「会话 × 本地自然日」** 聚合成 1 条片段记录（`at` 取当日最后一条消息时间），在「渠道构成」中分别作为 **`豆包`**、**`WorkBuddy`** 统计，在「内容类型」中均作为 **`对话`** 统计。
+
+**1. WorkBuddy 对话（直读本地原始日志，自动增量索引）**
+- **读取位置**：`workbuddy_dir`（默认 `~/.workbuddy`）下的 `projects/*/*.jsonl` 会话日志，并用 `workbuddy.db`（只读）补充会话标题；自动剔除工具调用记录与系统注入标签，只保留 `user` / `assistant` 自然语言文本。
+- **聚合与提速**：每个 `.jsonl` 文件按 `(mtime, size)` 缓存纯文本摘要到 `<workdir>/data/workbuddy_index.json`（位于 `workdir/data/` 下，已默认 gitignore，不会进仓库），首次全量扫描约十几秒，之后增量复用缓存只需几秒。
+- **开关与覆盖**：`--no-workbuddy` / `--with-chats` 或 `insight config --include-workbuddy false`、`--workbuddy-dir /path/to/.workbuddy`。
+
+**2. 豆包对话（本地快照目录 + `import-chats` 导入）**
+豆包桌面客户端本地消息数据库经过加密，不适合直接读取。因此 `insight` 采用**透明的本地按日快照**机制：
+- **快照目录**：默认 `<workdir>/data/doubao/`，按本地自然日存放 `YYYY-MM-DD.json`（文件名即日期，与消息发生时间一致；目录已默认 gitignore）。
+- **导入命令**：`insight import-chats <文件或目录...> [--doubao-dir 目录]`，支持传入一个或多个 JSON 文件或整个目录：
+  - 平台会话消息接口返回的 `{"conversation": {...}, "turns": [...]}` 原始 JSON（可单个或数组多个），或包含 `messages` 列表的导出文件；
+  - 已按日整理好的 `{"date": "YYYY-MM-DD", "sessions": [...]}` 快照文件（支持幂等重复导入，相同消息自动去重）；
+  - 每日导出的 `{"date": "YYYY-MM-DD", "transcript": ...}` 文本格式。
+  导入时会自动跳过 `type != "message"` 的工具调用项，只保留 `user` 和 `assistant` 文本。导入后 `insight` 下次生成任意周期洞察时自动读取该目录。
+- **日常刷新方式**：直接把新导出的 JSON 交给 `insight import-chats`，或者在你的 AI 助手里说「把最近几天的豆包对话导入 insight」，由助手通过只读会话接口拉取后调用 `insight import-chats` 写入快照目录。
+
+```bash
+insight import-chats /path/to/doubao_export.json              # 导入豆包导出 JSON 到默认快照目录
+insight import-chats /path/to/json_dir --doubao-dir /tmp/snap  # 指定文件/目录并写入自定义快照目录
+insight --daily --date today --no-doubao                       # 本次不纳入豆包对话（仍纳入 WorkBuddy）
+insight --daily --date today --no-chats                        # 本次关闭全部 AI 对话来源（含 WorkBuddy）
+insight config --include-chats false                           # 持久关闭 AI 对话总开关（false/true）
+insight config --include-doubao false                          # 单独持久关闭豆包（--include-workbuddy 同理）
+insight config --doubao-dir /path/to/doubao_snapshots          # 持久指定豆包快照目录（传 "" 恢复默认）
+```
+
+`insight status` 会同时显示收藏、笔记、滴答、豆包快照与 WorkBuddy 的路径、库内总条数 / 片段数及时间覆盖范围。
 
 ---
 
@@ -110,9 +173,10 @@ insight config --notes-db /path/to/notea.db          # 持久设置数据库路�
 | --- | --- |
 | `insight`（无参数） | 在终端中进入交互式菜单 |
 | `insight --daily ...` / `insight run --daily ...` | 生成洞察。`run` 可省略，直接以 `-` 开头的参数会自动按 `run` 处理 |
-| `insight config` | 查看或修改配置（模型通道、自动上传开关、数据源目录），`--check` 测试知识库连通性 |
+| `insight config` | 查看或修改配置（模型通道、自动上传开关、各数据源开关与目录），`--check` 测试知识库连通性 |
+| `insight import-chats <路径...>` | 导入豆包对话 JSON（原始会话消息或按日快照）到本地豆包快照目录，`--doubao-dir` 指定目标目录 |
 | `insight doctor` | 自检所有 AI 模型通道（Codex CLI 登录态、CodeBuddy CLI 版本、环境变量 Key、Ollama 在线状态）与当前 provider 解析结果 |
-| `insight status`（别名 `sources` / `info`） | 查看各平台收藏条数、日期覆盖范围、本地已生成报告数、知识库引用登记数 |
+| `insight status`（别名 `sources` / `info`） | 查看收藏、笔记、滴答、豆包、WorkBuddy 各数据源条数与日期覆盖范围，以及本地报告和知识库引用登记数 |
 | `insight repl` | 显式进入交互式菜单 |
 
 ### 生成洞察参数（`run` 子命令）
@@ -154,6 +218,12 @@ insight --daily --from 2026-12-01 --to 2026-12-07  # 按日批量生成
 | `--data-dir` | 单次指定收藏数据源目录（不改 `config.json`） |
 | `--with-notes` / `--no-notes` | 单次强制纳入 / 不纳入语雀小记笔记（覆盖 `include_notes` 配置） |
 | `--notes-db` | 单次指定 `notea` 的 SQLite 数据库文件路径（默认自动定位 `~/.notea/data/notea.db`） |
+| `--with-dida` / `--no-dida` | 单次强制纳入 / 不纳入滴答清单任务（覆盖 `include_dida` 配置） |
+| `--dida-db` | 单次指定滴答本地 SQLite 数据库文件路径 |
+| `--dida-time-mode` | 单次指定滴答时间口径：`completed_or_created` / `completed` / `created` / `due` |
+| `--with-chats` / `--no-chats` | 单次强制纳入 / 不纳入全部 AI 对话来源（豆包 + WorkBuddy） |
+| `--no-doubao` / `--no-workbuddy` | 单独关闭豆包对话快照 / WorkBuddy 对话日志（无对应 `--with-*`，可用配置或 `--with-chats`） |
+| `--doubao-dir` / `--workbuddy-dir` | 单次指定豆包快照目录 / WorkBuddy 数据目录 |
 | `--config` / `--workdir` | 指定配置文件路径 / 输出与状态文件工作目录 |
 
 **标题与文件名规范：**
@@ -167,7 +237,7 @@ insight --daily --from 2026-12-01 --to 2026-12-07  # 按日批量生成
 
 ### 缓存机制
 
-AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。缓存键包含 **模型通道与模型标识**（如 `codebuddy-cli|<model>`、`codex-cli|<model>`），切换通道不会串用缓存。同一周期内合并后的收藏与笔记条数、时间戳或模型未变时直接复用缓存秒出；加 `--force` 强制重算。
+AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。缓存键包含 **模型通道与模型标识**（如 `codebuddy-cli|<model>`、`codex-cli|<model>`）与提示词版本（当前 `PROMPT_VERSION = "insight-v4"`，已支持多源综合洞察）。同一周期内合并后的多源记录条数、时间戳或模型未变时直接复用缓存秒出；加 `--force` 强制重算。运行横幅会按来源组合显示「收藏洞察 / 收藏与笔记洞察 / 多源综合洞察」，正文导语同步显示「收藏 / 收藏与笔记 / 多源记录」。
 
 ---
 
@@ -187,11 +257,12 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 9. 只上传本地已生成的洞察（--upload-only）
 10. 预检本期与上传计划（--dry-run，不调模型、不写线上）
 11. 查看数据源与同步状态（status）
-12. 模型通道与同步配置（子菜单：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置）
+12. 模型通道与同步配置（子菜单 7 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置）
+13. 导入豆包对话 JSON 到本地快照目录
 0. 退出
 ```
 
-菜单顶部实时显示当前模型通道、`ai.auto_upload` 开关、笔记纳入开关与数据源目录；开启自动上传时，生成类菜单项会标注「（生成后自动同步知识库）」。执行每个选项前会先打印对应的 `insight ...` 命令行，方便对照学习参数。
+菜单顶部实时显示当前模型通道、`ai.auto_upload` 开关、笔记/滴答/对话三个来源开关与数据源目录；开启自动上传时，生成类菜单项会标注「（生成后自动同步知识库）」。执行每个选项前会先打印对应的 `insight ...` 命令行，方便对照学习参数。
 
 ---
 
@@ -202,7 +273,7 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 | `ai.provider` | 说明 | 凭证 / 环境要求 |
 | --- | --- | --- |
 | `codex-cli`（模板默认） | 调用本机 `codex exec` | 本机已安装 Codex CLI 且已执行 `codex login`（复用 ChatGPT 订阅登录态，无需 API Key） |
-| `codebuddy-cli`（备选） | 调用本机 `codebuddy -p --output-format json`，禁用工具与 MCP，纯文本推理 | 本机已安装并登录 CodeBuddy Code CLI；自动在 PATH 与 `~/.nvm/versions/node/*/bin/` 下查找可执行文件并补全 node PATH；不填 `ai.model` 时使用 CodeBuddy 默认模型 |
+| `codebuddy-cli`（备选） | 调用本机 `codebuddy -p --output-format text`，禁用工具与 MCP，纯文本推理（直接输出纯 JSON 文本，规避事件数组 128KB 截断风险；子进程按字节流完整接收后再做 UTF-8 解码） | 本机已安装并登录 CodeBuddy Code CLI；自动在 PATH 与 `~/.nvm/versions/node/*/bin/` 下查找可执行文件并补全 node PATH；不填 `ai.model` 时使用 CodeBuddy 默认模型 |
 | `auto` | 自动按顺序选择：已配置的 OpenAI 兼容 API Key → Codex CLI → CodeBuddy CLI → Ollama | 任一通道可用即可 |
 | `openai` | 任意 OpenAI 兼容 `/chat/completions` 接口（豆包火山方舟、DeepSeek、OpenAI、通义千问等） | 需设置 API Key（环境变量或 `.env`）与 `ai.model`（或使用 `ai.preset` 预设） |
 | `ollama` | 本机 Ollama 的 OpenAI 兼容接口（默认 `http://127.0.0.1:11434/v1`） | 本机已启动 Ollama 服务 |
@@ -334,6 +405,14 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
   "include_notes": true,
   "notes_db": "",
   "notes_time_field": "created_at",
+  "include_dida": true,
+  "dida_db": "",
+  "dida_time_mode": "completed_or_created",
+  "include_chats": true,
+  "include_doubao": true,
+  "include_workbuddy": true,
+  "doubao_dir": "",
+  "workbuddy_dir": "",
   "ai": {
     "provider": "codex-cli",
     "auto_upload": true,
@@ -372,6 +451,13 @@ cp .env.example .env   # 填入 YUQUE_TOKEN 或可选的 API Key
 | `include_notes` | `true` | 是否默认把同一周期的语雀小记笔记与收藏一起分析（命令行 `--with-notes` / `--no-notes` 单次覆盖） |
 | `notes_db` | `""` | `notea` 的 SQLite 数据库文件路径，空字符串时自动按 `NOTEA_HOME` → `~/.notea/data/notea.db` 查找 |
 | `notes_time_field` | `"created_at"` | 笔记归入周期的时间字段：`created_at`（创建时间）或 `updated_at`（最后更新时间） |
+| `include_dida` | `true` | 是否默认纳入滴答清单本地任务（`--with-dida` / `--no-dida` 单次覆盖） |
+| `dida_db` | `""` | 滴答本地 SQLite 路径，空字符串默认取 `~/Library/Group Containers/75TY9UT8AY.com.TickTick.task.mac/OSXCoreDataObjC.storedata` |
+| `dida_time_mode` | `"completed_or_created"` | 滴答归期口径：`completed_or_created` / `completed` / `created` / `due` |
+| `include_chats` | `true` | AI 对话来源总开关（`--with-chats` / `--no-chats` 单次覆盖） |
+| `include_doubao` / `include_workbuddy` | `true` / `true` | 在总开关开启时，分别控制是否纳入豆包快照与 WorkBuddy 对话（可用 `--no-doubao` / `--no-workbuddy` 单次关闭） |
+| `doubao_dir` | `""` | 豆包按日快照目录，空字符串默认 `<workdir>/data/doubao` |
+| `workbuddy_dir` | `""` | WorkBuddy 数据根目录，空字符串默认 `~/.workbuddy`（索引缓存在 `<workdir>/data/workbuddy_index.json`） |
 | `ai.provider` | `"codex-cli"` | 默认模型通道 |
 | `ai.auto_upload` | `true` | 正式 AI 洞察生成后是否自动上传（遵守 `--local` 与自定义 `--out` 安全边界） |
 | `ai.preset` / `ai.base_url` / `ai.model` | `""` | OpenAI 兼容接口预设、自定义接口地址、模型 ID（`model` 对 Codex/CodeBuddy 通道同样可用于指定模型） |
@@ -391,14 +477,20 @@ insight config --data-dir /path/to/collections    # 修改默认数据源目录
 insight config --include-notes true               # 默认纳入语雀小记笔记（false 关闭）
 insight config --notes-time-field created_at      # 按笔记创建时间归入周期（或 updated_at）
 insight config --notes-db /path/to/notea.db       # 指定笔记数据库路径
+insight config --include-dida true                # 默认纳入滴答清单任务
+insight config --dida-time-mode completed         # 滴答只按完成时间归期（completed_or_created / completed / created / due）
+insight config --include-chats true               # 默认纳入 AI 对话来源
+insight config --include-doubao true              # 纳入豆包对话快照
+insight config --include-workbuddy true           # 纳入 WorkBuddy 对话日志
+insight config --doubao-dir /path/to/snapshots    # 指定豆包快照目录
 ```
 
 ---
 
 ## 常见问题与定时任务
 
-**1. 运行提示「未在数据源目录找到收藏或笔记数据」**
-运行 `insight status` 查看当前 `data_dir` 以及各平台 JSON 是否命中。可以用 `insight config --data-dir /你的数据目录` 持久指定，或单次 `insight --data-dir /你的数据目录 --daily` 运行。
+**1. 运行提示「未在数据源目录找到收藏或笔记数据」或某新来源当天为 0 条**
+运行 `insight status` 查看当前 `data_dir` 以及各来源路径与条数是否命中。收藏 JSON 可以用 `insight config --data-dir /你的数据目录` 持久指定。滴答与对话都严格按**同一周期**归期：若本地滴答库今天新建/完成任务为 0（例如 Mac 滴答客户端未同步今天的手机操作），当天报告里滴答渠道就是 0 条，可打开一次 Mac 滴答 App 刷新，或改用周/月粒度观察。豆包对话需先通过 `insight import-chats` 导入快照才会被读取；WorkBuddy 对话直接从 `~/.workbuddy` 读取。所有来源缺失或目录不存在都只会降级跳过，不会报错中断。
 
 **2. 只想生成本地文件，不碰线上知识库**
 单次加 `--no-upload`；或用 `--local`（离线版本来就不自动传）；或全局执行 `insight config --auto-upload false`。

@@ -41,7 +41,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, date, timedelta
 
-PROMPT_VERSION = "insight-v3"
+PROMPT_VERSION = "insight-v4"
 
 AI_DEFAULT_CONFIG = {
     "provider": "codex-cli",
@@ -167,6 +167,7 @@ def _extract_json(text):
     except Exception:
         pass
     start = s.find("{")
+    candidates = []
     while start != -1:
         depth, in_str, esc = 0, False, False
         for i in range(start, len(s)):
@@ -190,10 +191,15 @@ def _extract_json(text):
                     try:
                         obj = json.loads(chunk)
                         if isinstance(obj, dict):
-                            return obj
+                            score = (10 if "themes" in obj else 0) + (5 if "partial_themes" in obj else 0) + len(obj)
+                            candidates.append((score, -start, obj))
                     except Exception:
-                        break
+                        pass
+                    break
         start = s.find("{", start + 1)
+    if candidates:
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        return candidates[0][2]
     raise ValueError("模型输出中没有可解析的 JSON 对象")
 
 
@@ -673,7 +679,7 @@ class CodeBuddyCliClient:
 
     def chat_json(self, system_prompt, user_prompt):
         cmd = [
-            self.bin_path, "-p", "--output-format", "json",
+            self.bin_path, "-p", "--output-format", "text",
             "--no-session-persistence", "--max-turns", "1",
             "--tools", "", "--strict-mcp-config",
             "--system-prompt", system_prompt,
@@ -687,10 +693,10 @@ class CodeBuddyCliClient:
                 prompt += "\n\n（注意：上一次输出无法被解析为合法 JSON。这次请务必只输出一个合法 JSON 对象，不要代码围栏、不要多余解释。）"
             with tempfile.TemporaryDirectory(prefix="insight-cb-") as td:
                 proc = subprocess.Popen(cmd, cwd=td, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                        stderr=subprocess.PIPE, start_new_session=True,
                                         env=self._env())
                 try:
-                    out, err = proc.communicate(input=prompt, timeout=self.timeout)
+                    out_b, err_b = proc.communicate(input=prompt.encode("utf-8"), timeout=self.timeout)
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(proc.pid, 9)
@@ -699,11 +705,13 @@ class CodeBuddyCliClient:
                     proc.wait()
                     last_err = RuntimeError("CodeBuddy CLI 单次分析超过 %d 秒超时" % int(self.timeout))
                     continue
+                out = (out_b or b"").decode("utf-8", errors="replace")
+                err = (err_b or b"").decode("utf-8", errors="replace")
                 if proc.returncode != 0:
                     msg = (err or out or "").strip().replace("\n", " ")[-300:]
                     raise RuntimeError("CodeBuddy CLI 不可用（返回码 %s）：%s" % (proc.returncode, msg))
                 try:
-                    text = self._parse_stdout(out)
+                    text = out.strip()
                     return _extract_json(text)
                 except RuntimeError:
                     raise
@@ -1009,15 +1017,29 @@ def _prev_keyword_baseline(prev_items, ops, top_n=25):
     """没有上月 AI 缓存时，用上月真实标题/摘要抽取高频词作为趋势对比基线。"""
     df = Counter()
     for r in prev_items:
-        for term in set(_tokenize((r.get("t") or "") + " " + (r.get("ab") or "")[:80])):
+        for term in set(_tokenize(_kw_text((r.get("t") or "") + " " + (r.get("ab") or "")[:80]))):
             df[term] += 1
     return [t for t, n in df.most_common(top_n) if n >= 2]
+
+
+def _source_noun(plats):
+    s = set(plats or []) - {"toutiao", "zhihu", "xiaohongshu", "bilibili"}
+    if not s:
+        return "收藏"
+    if s == {"notea"}:
+        return "收藏与笔记"
+    return "多源记录"
+
+
+def _source_kind_title(plats):
+    return {"收藏": "收藏洞察", "收藏与笔记": "收藏与笔记洞察", "多源记录": "多源综合洞察"}[_source_noun(plats)]
 
 
 def _format_item_lines(entries):
     lines = []
     for e in entries:
-        ab = e["ab"][:140] + ("…" if len(e["ab"]) > 140 else "")
+        lim = 600 if e["kind"] == "对话" else (260 if e["kind"] in ("笔记", "任务") else 140)
+        ab = e["ab"][:lim] + ("…" if len(e["ab"]) > lim else "")
         title = e["title"][:100] + ("…" if len(e["title"]) > 100 else "")
         line = "[%d] %s｜%s｜%s｜%s｜%s" % (e["idx"], e["plat_label"], e["kind"], e["date"], e["author"][:18], title)
         if ab and ab != title:
@@ -1031,7 +1053,7 @@ def _select_entries(all_entries, max_items):
     n = len(all_entries)
     if not max_items or max_items <= 0 or n <= max_items:
         return list(all_entries), False
-    scored = sorted(all_entries, key=lambda e: (-min(len(e["ab"]), 160), -e["at"]))[:max_items]
+    scored = sorted(all_entries, key=lambda e: (-min(len(e["ab"]), 500 if e["kind"] == "对话" else 160), -e["at"]))[:max_items]
     return sorted(scored, key=lambda e: e["idx"]), True
 
 
@@ -1123,11 +1145,13 @@ def _norm_result_shape(raw, valid_set):
 
 
 SYSTEM_PROMPT = (
-    "你是「个人收藏研究分析师」。你的任务是从一个人在同一时间段内的收藏内容（今日头条、知乎、小红书、B站等平台收藏）"
-    "和个人笔记（语雀小记，来源标签「小记」、类型「笔记」、作者「我」）里，提炼有洞察力的总结与兴趣分析，"
-    "帮助号主理解自己在关注什么、兴趣如何变化、外部收藏与自身笔记思考如何相互印证、哪些内容值得真正消化。\n"
-    "来源区分原则：小记/笔记是号主本人写下的思考、灵感与备忘，反映主动思考与输出意图；其他平台的收藏是外部信息输入。"
-    "分析时可特别留意「收藏了某主题外部资料，同时自己在小记里也写下相关思考」的内外呼应信号，不要混淆两类来源。\n"
+    "你是「个人认知与行动研究分析师」。你的任务是从一个人同一时间段内的四类记录里提炼有洞察力的总结与兴趣分析："
+    "① 外部收藏（头条/知乎/小红书/B站等平台收藏，外部信息输入）；"
+    "② 本人笔记（来源「小记」、类型「笔记」、作者「我」，本人写下的思考与备忘）；"
+    "③ 滴答任务（来源「滴答」、类型「任务」，包含「状态：已完成 / 待办」与清单名，代表计划与执行落地，不要当成外部阅读材料）；"
+    "④ AI 对话记录（来源「豆包」「WorkBuddy」、类型「对话」，是号主与 AI 助手的问答探讨，摘要里区分「提问：」（号主本人的提问）与「AI回答：」（助手的回复要点）——重点分析号主的提问意图与思考方向，AI 的回答只是背景上下文）。\n"
+    "来源区分与联动原则：特别留意「外部收藏输入 → 与 AI 对话探讨 → 自己写下笔记 → 列入滴答任务或完成」这一认知到行动的转化链路，"
+    "分析号主在关注什么、哪些问题在反复追问、兴趣如何迁移、哪些收藏或探讨真正转化成了思考沉淀与具体行动。\n"
     "工作原则：\n"
     "1. 只根据给定收藏的标题、摘要、平台、作者与给定统计数字进行分析，绝不编造链接、作者或外部事实。\n"
     "2. 所有引用具体收藏的地方，只能使用方括号条目行首的整数编号（如 indices、top_indices、index、related_indices 里的数字）。"
@@ -1202,7 +1226,7 @@ def _single_prompt(kind, pk, stats, entries, prev_ctx, sampled_note):
         '    "continuing": ["持续关注的长期主线"],',
         '    "cooling": ["%s减少或不再集中的方向（没有就写空数组）"]' % cur_w,
         "  },",
-        '  "cross_platform": ["跨来源交叉观察（如某主题同时出现在知乎和小红书、B站等多个平台，或同一主题既收藏外部文章又写下自己的笔记/小记，说明关注层次不同等，2-5条；单一来源少时可少写）"],',
+        '  "cross_platform": ["跨来源交叉观察（如某主题同时出现在多个外部平台，或「收藏资料 + AI对话探讨 + 小记思考 + 滴答任务」围绕同一主题形成链路，2-5条；单一来源少时可少写）"],',
         '  "deep_picks": [',
         '    {"index": 某条目编号, "reason": "为什么值得花时间重读（30-60字）", "insight": "这条内容可能带来的核心启发或可用点（40-80字）"}',
         "  ],",
@@ -1297,7 +1321,7 @@ def _reduce_prompt(kind, pk, stats, batch_summaries, prev_ctx):
         "    }",
         "  ],",
         '  "trend": {"new": ["..."], "growing": ["..."], "continuing": ["..."], "cooling": ["..."]},',
-        '  "cross_platform": ["跨来源交叉观察（含多平台收藏交叉、收藏与本人小记/笔记的呼应）2-5 条"],',
+        '  "cross_platform": ["跨来源交叉观察（外部平台间交叉，以及收藏/AI对话/小记/滴答任务之间的联动呼应）2-5 条"],',
         '  "deep_picks": [{"index": 真实编号, "reason": "值得重读的理由（30-60字）", "insight": "核心启发（40-80字）"}],',
         '  "actions": [{"title": "具体可落地的行动建议", "detail": "怎么做、产出什么（40-80字）", "related_indices": [1-4个编号]}]',
         "}",
@@ -1308,12 +1332,20 @@ def _reduce_prompt(kind, pk, stats, batch_summaries, prev_ctx):
 
 # ---------------- 离线本地规则版 ----------------
 
-_STOP_CHARS = set("的了是在和与我就你他她这那有没个为人为不对很都也还又而及或要等之其于把被让从到去来上下中大小多".split())
+_STOP_CHARS = set("的了是在和与我就你他她这那有没个为人为不对很都也还又而及或要等之其于把被让从到去来上下中大小多")
 _STOP_WORDS = {
     "什么", "怎么", "为什么", "如何", "一个", "我们", "你们", "可以", "这个", "那个", "这些", "那些",
     "自己", "没有", "还是", "就是", "视频", "文章", "收藏", "分享", "真的", "知道", "时候", "东西",
     "问题", "内容", "比较", "非常", "如果", "因为", "所以", "但是", "然后", "现在", "已经", "可能",
+    "提问", "回答", "当日", "状态", "清单",
 }
+
+
+_KW_META_RE = re.compile(r"状态：待办（按创建时间）|状态：已完成|我的提问：|AI回答要点：|提问：|AI回答：|项目：[^｜|\n]{0,40}")
+
+
+def _kw_text(text):
+    return _KW_META_RE.sub(" ", str(text or ""))
 
 
 def _tokenize(text):
@@ -1348,7 +1380,7 @@ def _build_local_result(ym, all_entries, items, prev_items, ops, kind="month"):
     df = Counter()
     item_terms = {}
     for e in all_entries:
-        terms = set(_tokenize(e["title"] + " " + e["ab"][:100]))
+        terms = set(_tokenize(_kw_text(e["title"] + " " + e["ab"][:100])))
         item_terms[e["idx"]] = terms
         for t in terms:
             df[t] += 1
@@ -1496,7 +1528,7 @@ def _build_local_result(ym, all_entries, items, prev_items, ops, kind="month"):
 
     top_tags = [t["name"] for t in themes[:6]]
     top_names = "、".join("「%s」" % t["name"] for t in themes[:3]) or "（主题分散）"
-    src_noun = "收藏与笔记" if any(r.get("_plat") == "notea" for r in items) else "收藏"
+    src_noun = _source_noun({r.get("_plat") for r in items})
     result = {
         "headline": "本地统计主线集中在 %s；共收录 %d 条%s，覆盖 %d 个自然日。" % (top_names, stats["total"], src_noun, stats["active_days"]),
         "overview": ("%s共收录 %d 条%s（%s），其中内容类型以 %s 为主。关键词聚类归纳出 %d 个主要主题：%s。"
@@ -1642,8 +1674,15 @@ def _run_ai_analysis(client, kind, ym, all_entries, items, prev_items, prev_cal_
 
     if total_batches == 1:
         _log("调用模型：%s（单批 %d 条一次成稿）…" % (client.label, len(selected)))
-        raw = client.chat_json(SYSTEM_PROMPT, _single_prompt(kind, ym, stats, selected, prev_ctx, sampled_note))
+        prompt = _single_prompt(kind, ym, stats, selected, prev_ctx, sampled_note)
+        raw = client.chat_json(SYSTEM_PROMPT, prompt)
         result = _norm_result_shape(raw, valid_set)
+        if not result.get("themes"):
+            _log("模型返回缺少有效 themes，追加严格约束重试一次…")
+            raw2 = client.chat_json(SYSTEM_PROMPT, prompt + "\n\n（重要提醒：上次返回结果缺少非空 themes 数组或顶层键名不对。这次请只返回顶层含 headline、overview、themes、deep_picks 等键的纯 JSON 对象，不要任何说明文字或示例片段。）")
+            result2 = _norm_result_shape(raw2, valid_set)
+            if result2.get("themes"):
+                result = result2
         batches_info = 1
     else:
         _log("调用模型：%s（共 %d 条，分 %d 批并行归纳，并发 %d）…" % (client.label, len(selected), total_batches, min(workers, total_batches)))
@@ -1801,7 +1840,7 @@ def render_insight_markdown(ym, result, meta, stats, prev_stats, ops, kind="mont
     h1_title = "%s · %s" % (PERIOD_DOC_PREFIX[kind], period_full_label(kind, ym))
     L = ["# %s\n" % h1_title]
     plat_str = " · ".join("%s %d" % (k, v) for k, v in stats["platforms"].items())
-    src_noun = "收藏与笔记" if meta.get("has_notes") else "收藏"
+    src_noun = _source_noun(meta.get("src_plats"))
     L.append("> 分析模式：%s　|　%s%s **%d** 条（%s）　|　生成时间：%s\n" % (
         mode_label, cur_w, src_noun, total, plat_str, datetime.now().strftime("%Y-%m-%d %H:%M")))
     cov_note = ("%s共 %d 条，AI 精读覆盖 %d 条（优先长摘要与近期条目）" % (cur_w, meta["total"], meta["analyzed"])
@@ -2012,9 +2051,9 @@ def render_insight_html(ym, result, meta, stats, prev_stats, ops, kind="month"):
                 '<span class="au">%s</span>') % (tag, _h(url), full_t, t, au)
 
     H = ['<div class="page">']
-    H.append('<div class="topline"><span class="kicker">INSIGHT · %s收藏洞察</span></div>' % kind_cn)
+    H.append('<div class="topline"><span class="kicker">INSIGHT · %s洞察</span></div>' % kind_cn)
     H.append("<h1>%s</h1>" % _h("%s · %s" % (PERIOD_DOC_PREFIX[kind], period_full_label(kind, ym))))
-    src_noun = "收藏与笔记" if meta.get("has_notes") else "收藏"
+    src_noun = _source_noun(meta.get("src_plats"))
     H.append('<p class="lede">%s<span class="dot">·</span>%s%s共 <b>%d</b> 条</p>' % (_h(plat_str), cur_w, src_noun, stats["total"]))
     if kind == "week":
         H.append('<p class="exported">统计周期：%s</p>' % _h(full_label))
@@ -2028,7 +2067,7 @@ def render_insight_html(ym, result, meta, stats, prev_stats, ops, kind="month"):
     H.append("</div>")
 
     H.append('<div class="hero">')
-    H.append("<p>%s</p>" % _h(result.get("headline") or "%s收藏洞察总览" % cur_w))
+    H.append("<p>%s</p>" % _h(result.get("headline") or "%s洞察总览" % cur_w))
     if result.get("overview"):
         H.append('<p class="overview">%s</p>' % _h(result["overview"]))
     H.append("</div>")
@@ -2487,8 +2526,8 @@ def cmd_insights(args, cfg, ops):
             hit = "有同粒度缓存记录（指纹一致时直接复用）" if c else "未生成过"
             _log("  - %s（%s）：%d 条，预计 %d 个批次（%s）→ 文件 %s" % (
                 period_full_label(k, pk), PERIOD_KIND_CN[k], len(items), nb, hit, period_doc_title(k, pk)))
-        has_note_items = any(r.get("_plat") == "notea" for _, pk in target_pairs for r in (by_period.get(pk) or []))
-        _log("合计分析 %d 条%s。去掉 --dry-run 即可正式生成。" % (total_analyzed_items, "收藏与笔记" if has_note_items else "收藏"))
+        all_target_plats = {r.get("_plat") for _, pk in target_pairs for r in (by_period.get(pk) or [])}
+        _log("合计分析 %d 条%s。去掉 --dry-run 即可正式生成。" % (total_analyzed_items, _source_noun(all_target_plats)))
         if do_upload:
             _log("")
             urc = _do_upload(ops, cfg, args, target_pairs, out_dir)
@@ -2511,7 +2550,7 @@ def cmd_insights(args, cfg, ops):
 
         _log("\n=== 生成 %s（%s）%s（%d 条） ===" % (
             period_full_label(kind, pk), PERIOD_KIND_CN[kind],
-            "收藏与笔记洞察" if any(r.get("_plat") == "notea" for r in items) else "收藏洞察",
+            _source_kind_title({r.get("_plat") for r in items}),
             len(items)))
         if mode_kind == "local":
             result = _build_local_result(pk, entries, items, prev_items, ops, kind=kind)
@@ -2529,6 +2568,7 @@ def cmd_insights(args, cfg, ops):
 
         meta["by_idx"] = by_idx
         meta["has_notes"] = any(e.get("plat") == "notea" for e in entries)
+        meta["src_plats"] = sorted({r.get("_plat") for r in items if r.get("_plat")})
         fmt = (getattr(args, "format", None) or "both").lower()
         os.makedirs(out_dir, exist_ok=True)
         title = _insight_doc_title(kind, pk)
