@@ -2316,19 +2316,17 @@ def run_repl():
         log("收藏源：%s" % cfg["data_dir"])
         log("===============================")
         menu = [
-            ("1", "本月洞察（本月截至今天）", ["--monthly", "--date", "today"]),
-            ("2", "上月洞察（上一个完整自然月）", ["--monthly", "--prev"]),
+            ("1", "今日日度洞察", ["--daily", "--date", "today"]),
+            ("2", "昨日日度洞察", ["--daily", "--prev"]),
             ("3", "本周洞察（本周一至今天所在周）", ["--weekly", "--date", "today"]),
             ("4", "上周洞察（上一个完整周，周一至周日）", ["--weekly", "--prev"]),
-            ("5", "今日日度洞察", ["--daily", "--date", "today"]),
-            ("6", "昨日日度洞察", ["--daily", "--prev"]),
+            ("5", "本月洞察（本月截至今天）", ["--monthly", "--date", "today"]),
+            ("6", "上月洞察（上一个完整自然月）", ["--monthly", "--prev"]),
             ("7", "指定日期 / 周 / 月 / 年生成", None),
             ("8", "离线本地规则版（本月，免费秒出，仅本地不上传）", ["--monthly", "--date", "today", "--local"]),
             ("9", "只上传本地已生成的洞察（--upload-only）", ["--upload-only"]),
-            ("a", "预检本期与上传计划（--dry-run，不调模型、不写线上）", ["--monthly", "--date", "today", "--dry-run"]),
-            ("b", "查看数据源与同步状态（status）", "status"),
-            ("c", "模型通道与同步配置", "config"),
-            ("d", "导入豆包对话 JSON 到本地快照（import-chats）", "import-chats"),
+            ("a", "查看数据源与同步状态（status）", "status"),
+            ("b", "模型通道与同步配置", "config"),
             ("0", "退出", None),
         ]
         for num, label, spec in menu:
@@ -2342,11 +2340,9 @@ def run_repl():
                 _log_menu_cmd("insight status")
             elif spec == "config":
                 _log_menu_cmd("insight config")
-            elif spec == "import-chats":
-                _log_menu_cmd("insight import-chats <JSON路径>")
             elif num == "7":
                 _log_menu_cmd("insight run --daily|--weekly|--monthly|--yearly <日期或周期>")
-        c = _ask("\n请选择 [1-9/a-d，0 退出]: ", "0")
+        c = _ask("\n请选择 [1-9/a-b，0 退出]: ", "0")
         if c is None:
             log("再见。")
             return 0
