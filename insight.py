@@ -2101,6 +2101,12 @@ def _ask_custom_period_args():
         return None
 
 
+def _display_width(text):
+    """计算字符串在终端中的显示列宽（东亚全角/宽字符按 2 列计，其余按 1 列计）。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+
+
 def _log_menu_cmd(cmd_text):
     """在菜单选项下方打印对应的命令行（灰色缩进，方便照抄到终端直接执行）。"""
     if not cmd_text:
@@ -2316,24 +2322,32 @@ def run_repl():
         log("收藏源：%s" % cfg["data_dir"])
         log("===============================")
         menu = [
-            ("1", "今日日度洞察", ["--daily", "--date", "today"]),
-            ("2", "昨日日度洞察", ["--daily", "--prev"]),
-            ("3", "本周洞察（本周一至今天所在周）", ["--weekly", "--date", "today"]),
-            ("4", "上周洞察（上一个完整周，周一至周日）", ["--weekly", "--prev"]),
-            ("5", "本月洞察（本月截至今天）", ["--monthly", "--date", "today"]),
-            ("6", "上月洞察（上一个完整自然月）", ["--monthly", "--prev"]),
-            ("7", "指定日期 / 周 / 月 / 年生成", None),
-            ("8", "离线本地规则版（本月，免费秒出，仅本地不上传）", ["--monthly", "--date", "today", "--local"]),
-            ("9", "只上传本地已生成的洞察（--upload-only）", ["--upload-only"]),
-            ("a", "查看数据源与同步状态（status）", "status"),
-            ("b", "模型通道与同步配置", "config"),
-            ("0", "退出", None),
+            ("1", "今日洞察", "", ["--daily", "--date", "today"]),
+            ("2", "昨日洞察", "", ["--daily", "--prev"]),
+            ("3", "本周洞察", "本周一至今天所在周", ["--weekly", "--date", "today"]),
+            ("4", "上周洞察", "上一个完整周（周一至周日）", ["--weekly", "--prev"]),
+            ("5", "本月洞察", "本月截至今天", ["--monthly", "--date", "today"]),
+            ("6", "上月洞察", "上一个完整自然月", ["--monthly", "--prev"]),
+            ("7", "指定日期 / 周 / 月 / 年生成", "", None),
+            ("8", "离线本地规则版", "本月数据，免费秒出，仅本地不上传", ["--monthly", "--date", "today", "--local"]),
+            ("9", "只上传本地已生成的洞察", "--upload-only", ["--upload-only"]),
+            ("a", "查看数据源与同步状态", "status", "status"),
+            ("b", "模型通道与同步配置", "", "config"),
+            ("0", "退出", "", None),
         ]
-        for num, label, spec in menu:
-            extra = ""
+        rows = []
+        for num, label, note, spec in menu:
+            sync_note = ""
             if isinstance(spec, list) and au and not any(x in spec for x in ("--local", "--upload-only", "--dry-run")):
-                extra = "（生成后自动同步知识库）"
-            log("  %s. %s%s" % (num, label, extra))
+                sync_note = "生成后自动同步知识库"
+            full_note = " · ".join(x for x in (note, sync_note) if x)
+            left = "  %s. %s" % (num, label)
+            rows.append((left, full_note, spec, num))
+        # 按显示宽度（中文/全角按 2 列计）对齐右列注释，保证所有注释在同一列起始
+        note_col = max(_display_width(left) for left, _, _, _ in rows) + 4
+        for left, full_note, spec, num in rows:
+            line = left + (" " * (note_col - _display_width(left)) + full_note if full_note else "")
+            log(line)
             if isinstance(spec, list):
                 _log_menu_cmd("insight run " + " ".join(shlex.quote(a) for a in spec))
             elif spec == "status":
@@ -2354,7 +2368,7 @@ def run_repl():
         if not chosen:
             log("无效选项：%s" % c)
             continue
-        spec = chosen[2]
+        spec = chosen[3]
         if chosen[0] == "7":
             spec = _ask_custom_period_args()
             if not spec:
