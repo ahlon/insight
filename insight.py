@@ -19,6 +19,8 @@ insight —— 个人收藏 AI 总结与兴趣洞察命令行工具（按日 / �
   insight status                           查看数据源条数、覆盖日期与同步概况
 """
 
+__version__ = "1.1.0"
+
 import argparse
 import glob
 import html as _html
@@ -31,6 +33,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+import termios
+import tty
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2060,236 +2064,410 @@ def _ask(prompt, default=""):
     return s or default
 
 
-def _ask_custom_period_args():
-    items = [
-        ("day", "按日洞察：指定某天（YYYY-MM-DD 或 today）"),
-        ("week", "按周洞察：指定周内日期 YYYY-MM-DD 或周标识 YYYY-Www"),
-        ("month", "按月洞察：指定月份 YYYY-MM"),
-        ("year", "按年洞察：指定年份 YYYY"),
-    ]
-    for i, (_k, label) in enumerate(items, 1):
-        log("  %d. %s" % (i, label))
-    log("  0. 返回")
-    pick = _ask("选择粒度 [1-4，回车默认 3]: ", "3")
-    if pick is None or pick == "0":
-        return None
-    mp = {"1": "day", "2": "week", "3": "month", "4": "year",
-          "day": "day", "week": "week", "month": "month", "year": "year"}
-    kind = mp.get(pick.lower())
-    if not kind:
-        log("无效选择。")
-        return None
-    from ai_insights import parse_date_flexible, normalize_week_key, parse_period_key
-    raw = _ask("请输入对应日期/周/月/年：")
-    if not raw:
-        return None
+def _clear_screen():
+    """清空当前屏幕显示（保留终端向上滚动历史），避免菜单与旧日志叠屏。"""
+    if sys.stdout.isatty():
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
+
+
+def _wait_return_key(prompt="按任意键返回菜单…"):
+    """结果页保持展示，等用户按任意键再返回菜单；非 TTY 直接返回不阻塞管道。"""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    out = sys.stdout
+    out.write("\n\x1b[2m" + prompt + "\x1b[0m")
+    out.flush()
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
     try:
-        if kind == "day":
-            return ["--daily", "--date", parse_date_flexible(raw).isoformat()]
-        if kind == "week":
-            if "-" in raw and raw.split("-")[1].upper().startswith("W"):
-                return ["--weekly", "--week", normalize_week_key(raw)]
-            return ["--weekly", "--date", parse_date_flexible(raw).isoformat()]
-        if kind == "month":
-            if len(raw) == 4 and raw.isdigit():
-                return ["--monthly", "--date", raw + "-01"]
-            parse_period_key("month", raw)
-            return ["--monthly", "--month", raw]
-        return ["--yearly", "--year", parse_period_key("year", raw)]
-    except ValueError as e:
-        log("输入格式有误：%s" % e)
-        return None
+        tty.setcbreak(fd)
+        try:
+            os.read(fd, 1)
+        except Exception:
+            pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\r\n")
+        out.flush()
 
 
 def _display_width(text):
-    """计算字符串在终端中的显示列宽（东亚全角/宽字符按 2 列计，其余按 1 列计）。"""
+    """计算字符串在终端中的显示列宽（东亚全角/宽字符按 2 列计，组合字符按 0 列，其余按 1 列计）。"""
     import unicodedata
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+    w = 0
+    for ch in str(text):
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
 
 
-def _log_menu_cmd(cmd_text):
-    """在菜单选项下方打印对应的命令行（灰色缩进，方便照抄到终端直接执行）。"""
-    if not cmd_text:
-        return
-    if sys.stdout.isatty():
-        log("\x1b[2m        $ %s\x1b[0m" % cmd_text)
-    else:
-        log("        $ %s" % cmd_text)
+def _pad_display(text, width):
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _item_num_label(key, idx, items):
+    """计算菜单编号前缀：back/exit 显示 0.，单字母 key 显示 a.，其余顺序显示 1. 2. ..."""
+    if key == "back" or key == "exit":
+        return "0."
+    if isinstance(key, str) and len(key) == 1 and key.isalpha():
+        return key.lower() + "."
+    n = 0
+    for k, _, _ in items[:idx + 1]:
+        if k not in ("back", "exit") and not (isinstance(k, str) and len(k) == 1 and k.isalpha()):
+            n += 1
+    return "%d." % n
+
+
+def _select_menu(title, items, default=0, subtitle=None):
+    """统一交互菜单组件。
+
+    items: [(key, label, desc), ...]（key 可为数字标识、'back'/'exit' 或单字母如 'a'/'b'）
+    返回：选中项索引（0..n-1）；取消/按 0 / q / Esc 返回 None。
+    TTY：清屏渲染，支持 ↑/↓（或 j/k）移动、Enter 确认、数字/字母单键直选（无需回车）；
+    非 TTY：平铺 `1.` / `0.` 编号列表，input 输入编号/字母/key 回车。
+    """
+    items = [(it[0], it[1], (it[2] if len(it) > 2 else "")) for it in items]
+    n = len(items)
+    if not n:
+        return None
+    num_labels = [_item_num_label(it[0], i, items) for i, it in enumerate(items)]
+    col_w = max(_display_width("%s %s" % (num_labels[i], items[i][1])) for i in range(n)) + 3
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+
+    if not is_tty:
+        print("\n" + title)
+        if subtitle:
+            print(subtitle)
+        for i, (_, label, desc) in enumerate(items):
+            left = _pad_display("%s %s" % (num_labels[i], label), col_w)
+            print("  %s%s" % (left, desc or ""))
+        while True:
+            try:
+                raw = input("请选择（输入编号或字母，0/q 返回）: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return None
+            if raw in ("0", "q", "quit", "exit", "esc", "back"):
+                return None
+            matched = []
+            for i, it in enumerate(items):
+                k = str(it[0]).lower()
+                if raw == k or raw == num_labels[i].rstrip(".") or raw == items[i][1].lower():
+                    matched.append(i)
+            if matched:
+                return matched[0]
+            print("无效选择：%s（请输入列表编号或字母，0 返回）" % raw)
+
+    # TTY 模式：进入菜单先清屏，每次只保留当前这一层菜单
+    out = sys.stdout
+    fd = sys.stdin.fileno()
+    pos = default if 0 <= default < n else 0
+    while not (0 <= pos < n) and n:
+        pos = 0
+
+    def render_lines():
+        lines = ["\x1b[1m%s\x1b[0m" % title]
+        if subtitle:
+            for sl in subtitle.splitlines():
+                lines.append("\x1b[2m%s\x1b[0m" % sl)
+        for i, (_, label, desc) in enumerate(items):
+            text = _pad_display("%s %s" % (num_labels[i], label), col_w) + (desc or "")
+            if i == pos:
+                lines.append("\x1b[36m\x1b[1m  ❯ %s\x1b[0m" % text)
+            else:
+                lines.append("    %s" % text)
+        lines.append("\x1b[2m↑/↓ 或 j/k 移动 · Enter 确认 · 数字/字母键直选 · 0/q 返回\x1b[0m")
+        return lines
+
+    _clear_screen()
+    lines = render_lines()
+    out.write("\n".join(lines) + "\n")
+    out.flush()
+    n_lines = len(lines)
+
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        out.write("\x1b[?25l")
+        out.flush()
+        while True:
+            try:
+                ch = os.read(fd, 1)
+            except KeyboardInterrupt:
+                return None
+            if not ch:
+                return None
+            # 方向键序列
+            if ch == b"\x1b":
+                import select as _sel
+                r, _, _ = _sel.select([fd], [], [], 0.05)
+                if r:
+                    seq = os.read(fd, 2)
+                    if seq in (b"[A", b"OA"):
+                        pos = (pos - 1) % n
+                    elif seq in (b"[B", b"OB"):
+                        pos = (pos + 1) % n
+                else:
+                    return None  # 单独按 Esc 返回
+            elif ch in (b"\r", b"\n"):
+                return pos
+            else:
+                try:
+                    c = ch.decode("utf-8").lower()
+                except Exception:
+                    c = ""
+                if c in ("q", "0"):
+                    return None
+                if c in ("j",):
+                    pos = (pos + 1) % n
+                elif c in ("k",):
+                    pos = (pos - 1) % n
+                else:
+                    hit = None
+                    for i, it in enumerate(items):
+                        k = str(it[0]).lower()
+                        if len(k) == 1 and k.isalpha() and c == k:
+                            hit = i
+                            break
+                    if hit is None and c.isdigit():
+                        for i, nl in enumerate(num_labels):
+                            if nl == c + ".":
+                                hit = i
+                                break
+                    if hit is not None:
+                        return hit
+                    continue
+
+            # 重绘菜单区域（行数固定，原位覆盖）
+            out.write("\x1b[%dA" % n_lines)
+            for ln in render_lines():
+                out.write("\r\x1b[2K" + ln + "\n")
+            out.flush()
+    except KeyboardInterrupt:
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\x1b[?25h\r\n")
+        out.flush()
+
+
+def _exec_menu_command(argv):
+    """菜单触发子命令的统一执行器：清屏 → 打印命令行 → 执行 → 停留展示结果等按键。"""
+    _clear_screen()
+    log(">>> 执行：insight %s" % " ".join(shlex.quote(str(a)) for a in argv))
+    try:
+        main(list(argv))
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        if code:
+            log("[命令退出码 %d]" % code)
+    except KeyboardInterrupt:
+        log("\n已中断当前命令。")
+    _wait_return_key()
+
+
+def _ask_in_clean_screen(title, prompt, default=""):
+    _clear_screen()
+    log("【%s】" % title)
+    return _ask(prompt, default)
+
+
+def _ask_custom_period_args():
+    items = [
+        ("day", "按日洞察", "指定某天（YYYY-MM-DD 或 today）"),
+        ("week", "按周洞察", "指定周内日期 YYYY-MM-DD 或周标识 YYYY-Www"),
+        ("month", "按月洞察", "指定月份 YYYY-MM"),
+        ("year", "按年洞察", "指定年份 YYYY"),
+        ("back", "返回主菜单", "按数字键 0 返回"),
+    ]
+    while True:
+        idx = _select_menu("【指定周期】请选择洞察粒度", items, default=2)
+        if idx is None or items[idx][0] == "back":
+            return None
+        kind = items[idx][0]
+        raw = _ask_in_clean_screen("指定周期", "请输入对应日期 / 周 / 月 / 年（输入 q 返回）：")
+        if not raw:
+            return None
+        try:
+            from ai_insights import parse_date_flexible, normalize_week_key, parse_period_key
+            if kind == "day":
+                return ["--daily", "--date", parse_date_flexible(raw).isoformat()]
+            if kind == "week":
+                if "-" in raw and raw.split("-")[1].upper().startswith("W"):
+                    return ["--weekly", "--week", normalize_week_key(raw)]
+                return ["--weekly", "--date", parse_date_flexible(raw).isoformat()]
+            if kind == "month":
+                if len(raw) == 4 and raw.isdigit():
+                    return ["--monthly", "--date", raw + "-01"]
+                parse_period_key("month", raw)
+                return ["--monthly", "--month", raw]
+            return ["--yearly", "--year", parse_period_key("year", raw)]
+        except ValueError as e:
+            log("输入格式有误：%s（3 秒后返回重输）" % e)
+            time.sleep(3)
 
 
 def _menu_notes(cfg):
     while True:
-        log("\n【语雀小记（笔记）数据源】")
-        log("  当前：纳入笔记=%s，时间字段=%s，库路径=%s" % (
-            cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at", resolve_notes_db(cfg)))
-        log("  1. 开关「纳入笔记」（include_notes）")
-        _log_menu_cmd("insight config --include-notes true|false")
-        log("  2. 切换归入周期的时间字段（created_at 创建时间 / updated_at 更新时间）")
-        _log_menu_cmd("insight config --notes-time-field created_at|updated_at")
-        log("  3. 修改 notea.db 数据库路径（留空则自动定位 ~/.notea/data/notea.db）")
-        _log_menu_cmd("insight config --notes-db <数据库文件路径>")
-        log("  0. 返回配置菜单")
-        c = _ask("请选择 [0-3]: ", "0")
-        if c is None or c == "0":
-            return
-        if c == "1":
-            cur = cfg.get("include_notes", True)
-            main(["config", "--include-notes", "false" if cur else "true"])
-        elif c == "2":
-            tf = _ask("输入 created_at 或 updated_at：")
-            if tf:
-                main(["config", "--notes-time-field", tf])
-        elif c == "3":
-            d = _ask("notea.db 文件路径（输入 auto 或留空恢复自动定位；输入 cancel 取消）：", "")
-            if d and d.lower() != "cancel":
-                main(["config", "--notes-db", "" if d.lower() == "auto" else d])
-        else:
-            log("无效选项。")
         try:
             cfg = load_config(NS_FOR_REPL)
         except SystemExit:
             pass
+        subtitle = "当前：纳入笔记=%s，时间字段=%s，库路径=%s" % (
+            cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at", resolve_notes_db(cfg))
+        items = [
+            ("inc", "开关「纳入笔记」", "insight config --include-notes true|false"),
+            ("tf", "切换时间字段", "created_at 创建时间 / updated_at 更新时间"),
+            ("path", "修改 notea.db 路径", "insight config --notes-db <路径>"),
+            ("back", "返回主菜单", "按数字键 0 返回"),
+        ]
+        idx = _select_menu("【配置 · 语雀小记数据源】", items, subtitle=subtitle)
+        if idx is None or items[idx][0] == "back":
+            return
+        key = items[idx][0]
+        if key == "inc":
+            cur = cfg.get("include_notes", True)
+            _exec_menu_command(["config", "--include-notes", "false" if cur else "true"])
+        elif key == "tf":
+            tf = _ask_in_clean_screen("切换时间字段", "输入 created_at 或 updated_at（q 取消）：")
+            if tf:
+                _exec_menu_command(["config", "--notes-time-field", tf])
+        elif key == "path":
+            d = _ask_in_clean_screen("修改 notea.db 路径", "输入文件路径（auto 恢复自动定位，留空取消）：", "")
+            if d:
+                _exec_menu_command(["config", "--notes-db", "" if d.lower() == "auto" else d])
 
 
 def _menu_extra_sources(cfg):
     while True:
-        log("\n【滴答清单与 AI 对话数据源】")
-        log("  当前：滴答=%s（时间口径 %s）｜ 对话=%s（豆包=%s，WorkBuddy=%s）" % (
-            cfg.get("include_dida", True), cfg.get("dida_time_mode") or "completed_or_created",
-            cfg.get("include_chats", True), cfg.get("include_doubao", True), cfg.get("include_workbuddy", True)))
-        log("  1. 开关滴答清单（include_dida）")
-        _log_menu_cmd("insight config --include-dida true|false")
-        log("  2. 切换滴答时间口径（completed_or_created 完成优先/创建兜底 ｜ completed 仅完成 ｜ created 仅创建 ｜ due 按到期日）")
-        _log_menu_cmd("insight config --dida-time-mode completed_or_created|completed|created|due")
-        log("  3. 开关全部 AI 对话记录（include_chats：豆包 + WorkBuddy）")
-        _log_menu_cmd("insight config --include-chats true|false")
-        log("  4. 单独开关豆包对话（include_doubao）")
-        _log_menu_cmd("insight config --include-doubao true|false")
-        log("  5. 单独开关 WorkBuddy 对话（include_workbuddy）")
-        _log_menu_cmd("insight config --include-workbuddy true|false")
-        log("  6. 导入豆包对话 JSON 到本地快照目录（import-chats）")
-        _log_menu_cmd("insight import-chats <JSON文件路径...>")
-        log("  7. 切换滴答读取方式 dida_source（cli 默认dida-cli优先 / mcp 官方MCP优先 / auto 自动 / local 本地库）")
-        _log_menu_cmd("insight config --dida-source cli|mcp|auto|local")
-        log("  0. 返回配置菜单")
-        c = _ask("请选择 [0-7]: ", "0")
-        if c is None or c == "0":
-            return
-        if c == "1":
-            main(["config", "--include-dida", "false" if cfg.get("include_dida", True) else "true"])
-        elif c == "2":
-            dm = _ask("输入口径（%s）：" % "/".join(DIDA_TIME_MODES))
-            if dm:
-                main(["config", "--dida-time-mode", dm])
-        elif c == "3":
-            main(["config", "--include-chats", "false" if cfg.get("include_chats", True) else "true"])
-        elif c == "4":
-            main(["config", "--include-doubao", "false" if cfg.get("include_doubao", True) else "true"])
-        elif c == "5":
-            main(["config", "--include-workbuddy", "false" if cfg.get("include_workbuddy", True) else "true"])
-        elif c == "6":
-            p = _ask("输入豆包对话 JSON 文件路径（取消输入 cancel）：")
-            if p and p.lower() != "cancel":
-                main(["import-chats", p])
-        elif c == "7":
-            ds = _ask("输入读取方式（%s，当前 %s）：" % ("/".join(DIDA_SOURCES), resolve_dida_source(cfg)))
-            if ds:
-                main(["config", "--dida-source", ds])
-        else:
-            log("无效选项。")
         try:
             cfg = load_config(NS_FOR_REPL)
         except SystemExit:
             pass
+        subtitle = "当前：滴答=%s（口径 %s）｜ 对话=%s（豆包=%s，WorkBuddy=%s）" % (
+            cfg.get("include_dida", True), cfg.get("dida_time_mode") or "completed_or_created",
+            cfg.get("include_chats", True), cfg.get("include_doubao", True), cfg.get("include_workbuddy", True))
+        items = [
+            ("dida", "开关滴答清单", "include_dida true/false"),
+            ("dtm", "切换滴答时间口径", "completed_or_created / completed / created / due"),
+            ("chats", "开关全部 AI 对话", "include_chats（豆包 + WorkBuddy）"),
+            ("doubao", "单独开关豆包对话", "include_doubao true/false"),
+            ("wb", "单独开关 WorkBuddy", "include_workbuddy true/false"),
+            ("imp", "导入豆包对话 JSON", "insight import-chats <文件或目录...>"),
+            ("dsrc", "切换滴答读取方式", "dida_source：cli（默认）/ mcp / auto / local"),
+            ("back", "返回主菜单", "按数字键 0 返回"),
+        ]
+        idx = _select_menu("【配置 · 滴答与 AI 对话数据源】", items, subtitle=subtitle)
+        if idx is None or items[idx][0] == "back":
+            return
+        key = items[idx][0]
+        if key == "dida":
+            _exec_menu_command(["config", "--include-dida", "false" if cfg.get("include_dida", True) else "true"])
+        elif key == "dtm":
+            dm = _ask_in_clean_screen("切换滴答时间口径", "输入口径（%s，q 取消）：" % "/".join(DIDA_TIME_MODES))
+            if dm:
+                _exec_menu_command(["config", "--dida-time-mode", dm])
+        elif key == "chats":
+            _exec_menu_command(["config", "--include-chats", "false" if cfg.get("include_chats", True) else "true"])
+        elif key == "doubao":
+            _exec_menu_command(["config", "--include-doubao", "false" if cfg.get("include_doubao", True) else "true"])
+        elif key == "wb":
+            _exec_menu_command(["config", "--include-workbuddy", "false" if cfg.get("include_workbuddy", True) else "true"])
+        elif key == "imp":
+            paths = _ask_in_clean_screen("导入豆包对话 JSON", "输入 JSON 文件或目录路径（多个用空格分隔，q 取消）：")
+            if paths:
+                _exec_menu_command(["import-chats"] + paths.split())
+        elif key == "dsrc":
+            ds = _ask_in_clean_screen("切换滴答读取方式", "输入读取方式（%s，当前 %s，q 取消）：" % ("/".join(DIDA_SOURCES), resolve_dida_source(cfg)))
+            if ds:
+                _exec_menu_command(["config", "--dida-source", ds])
 
 
 def _menu_notifications(cfg):
     while True:
-        log("\n【系统通知设置】")
-        log("  当前：完成后通知=%s ｜ 提示音=%s" % (
-            "开启" if cfg.get("notify_on_complete", True) else "关闭", cfg.get("notify_sound") or "（静音）"))
-        log("  1. 开关任务完成后的系统通知（notify_on_complete）")
-        _log_menu_cmd("insight config --notify true|false")
-        log("  2. 修改提示音（Glass / Ping / Submarine 等，留空输入 none 表示静音）")
-        _log_menu_cmd('insight config --notify-sound "Glass"（传 "" 静音）')
-        log("  3. 立即发送一条测试通知")
-        _log_menu_cmd("insight config --test-notify")
-        log("  0. 返回配置菜单")
-        c = _ask("请选择 [0-3]: ", "0")
-        if c is None or c == "0":
-            return
-        if c == "1":
-            main(["config", "--notify", "false" if cfg.get("notify_on_complete", True) else "true"])
-        elif c == "2":
-            s = _ask("提示音名称（Glass/Ping/Submarine；输入 none 静音，留空取消）：")
-            if s:
-                main(["config", "--notify-sound", "" if s.lower() == "none" else s])
-        elif c == "3":
-            b = send_system_notification("insight 测试通知", "这是一条测试通知，收到说明桌面提醒已正常工作。",
-                                         subtitle="通知测试", sound=cfg.get("notify_sound") or "Glass")
-            log("测试通知发送结果：%s" % ("成功（后端 %s）" % b if b else "未成功（请检查系统通知权限）"))
-        else:
-            log("无效选项。")
         try:
             cfg = load_config(NS_FOR_REPL)
         except SystemExit:
             pass
+        subtitle = "当前：完成后通知=%s ｜ 提示音=%s" % (
+            "开启" if cfg.get("notify_on_complete", True) else "关闭", cfg.get("notify_sound") or "（静音）")
+        items = [
+            ("toggle", "开关任务完成通知", "notify_on_complete true/false"),
+            ("sound", "修改提示音", "Glass / Ping / Submarine 等；none 静音"),
+            ("test", "立即发送测试通知", "insight config --test-notify"),
+            ("back", "返回主菜单", "按数字键 0 返回"),
+        ]
+        idx = _select_menu("【配置 · 系统通知设置】", items, subtitle=subtitle)
+        if idx is None or items[idx][0] == "back":
+            return
+        key = items[idx][0]
+        if key == "toggle":
+            _exec_menu_command(["config", "--notify", "false" if cfg.get("notify_on_complete", True) else "true"])
+        elif key == "sound":
+            s = _ask_in_clean_screen("修改提示音", "提示音名称（Glass/Ping/Submarine；none 静音，留空取消）：")
+            if s:
+                _exec_menu_command(["config", "--notify-sound", "" if s.lower() == "none" else s])
+        elif key == "test":
+            _clear_screen()
+            b = send_system_notification("insight 测试通知", "这是一条测试通知，收到说明桌面提醒已正常工作。",
+                                         subtitle="通知测试", sound=cfg.get("notify_sound") or "Glass")
+            log("测试通知发送结果：%s" % ("成功（后端 %s）" % b if b else "未成功（请检查系统通知权限）"))
+            _wait_return_key()
 
 
 def _menu_config(cfg):
     while True:
-        log("\n【模型与同步配置】")
-        log("  1. 切换模型通道（codex-cli / codebuddy-cli / auto 等）")
-        _log_menu_cmd("insight config --ai-provider <通道>")
-        log("  2. 开关「生成后自动上传知识库」（ai.auto_upload）")
-        _log_menu_cmd("insight config --auto-upload true|false")
-        log("  3. 检查 AI 模型通道状态（doctor）")
-        _log_menu_cmd("insight doctor")
-        log("  4. 检查语雀知识库连通性")
-        _log_menu_cmd("insight config --check")
-        log("  5. 修改默认收藏数据源目录（data_dir）")
-        _log_menu_cmd("insight config --data-dir <目录>")
-        log("  6. 设置语雀小记（笔记）数据源（开关 / 时间字段 / 库路径）")
-        _log_menu_cmd("insight config --include-notes ...（进入子菜单）")
-        log("  7. 设置滴答清单与 AI 对话数据源（开关 / 时间口径 / 导入豆包 JSON）")
-        _log_menu_cmd("insight config --include-dida ...（进入子菜单）")
-        log("  8. 设置任务完成后的系统通知（开关 / 提示音 / 测试通知）")
-        _log_menu_cmd("insight config --notify ...（进入子菜单）")
-        log("  0. 返回主菜单")
-        c = _ask("请选择 [0-8]: ", "0")
-        if c is None or c == "0":
-            return
-        if c == "1":
-            log("可选通道：%s" % PROVIDER_CHOICES_HINT)
-            p = _ask("输入通道名称（输入 codex / codebuddy 也可）：")
-            if p:
-                main(["config", "--ai-provider", p])
-        elif c == "2":
-            cur = (cfg.get("ai") or {}).get("auto_upload", True)
-            log("当前 ai.auto_upload=%s" % ("true" if cur else "false"))
-            v = _ask("设为 true 还是 false？（true=自动上传 / false=默认仅本地）：")
-            if v:
-                main(["config", "--auto-upload", v])
-        elif c == "3":
-            main(["doctor"])
-        elif c == "4":
-            main(["config", "--check"])
-        elif c == "5":
-            d = _ask("新的 data_dir 绝对路径（留空取消）：", "")
-            if d:
-                main(["config", "--data-dir", d])
-        elif c == "6":
-            _menu_notes(cfg)
-        elif c == "7":
-            _menu_extra_sources(cfg)
-        elif c == "8":
-            _menu_notifications(cfg)
-        else:
-            log("无效选项。")
         try:
             cfg = load_config(NS_FOR_REPL)
         except SystemExit:
             pass
+        aicfg = cfg.get("ai") or {}
+        subtitle = "当前：模型=%s ｜ 自动上传=%s ｜ 笔记=%s ｜ 滴答=%s ｜ 对话=%s" % (
+            aicfg.get("provider"), "开" if aicfg.get("auto_upload", True) else "关",
+            "开" if cfg.get("include_notes", True) else "关",
+            "开" if cfg.get("include_dida", True) else "关",
+            "开" if cfg.get("include_chats", True) else "关")
+        items = [
+            ("provider", "切换模型通道", "codex-cli / codebuddy-cli / auto 等"),
+            ("au", "开关自动上传知识库", "ai.auto_upload true/false"),
+            ("doctor", "模型通道自检", "insight doctor"),
+            ("check", "语雀连通性检查", "insight config --check"),
+            ("datadir", "修改收藏数据源目录", "config --data-dir <目录>"),
+            ("notes", "语雀小记数据源设置", "开关 / 时间字段 / 库路径"),
+            ("extra", "滴答与 AI 对话数据源", "开关 / 时间口径 / 导入豆包 JSON"),
+            ("notify", "系统通知设置", "开关 / 提示音 / 测试通知"),
+            ("back", "返回主菜单", "按数字键 0 返回"),
+        ]
+        idx = _select_menu("【配置】模型通道与数据源设置", items, subtitle=subtitle)
+        if idx is None or items[idx][0] == "back":
+            return
+        key = items[idx][0]
+        if key == "provider":
+            log_hint = "可选通道：%s" % PROVIDER_CHOICES_HINT
+            p = _ask_in_clean_screen("切换模型通道", "%s\n输入通道名称（codex / codebuddy 也可，q 取消）：" % log_hint)
+            if p:
+                _exec_menu_command(["config", "--ai-provider", p])
+        elif key == "au":
+            cur = (cfg.get("ai") or {}).get("auto_upload", True)
+            v = _ask_in_clean_screen("开关自动上传知识库", "当前=%s，设为 true 还是 false？（留空取消）：" % ("true" if cur else "false"))
+            if v:
+                _exec_menu_command(["config", "--auto-upload", v])
+        elif key == "doctor":
+            _exec_menu_command(["doctor"])
+        elif key == "check":
+            _exec_menu_command(["config", "--check"])
+        elif key == "datadir":
+            d = _ask_in_clean_screen("修改收藏数据源目录", "新的 data_dir 绝对路径（留空取消）：", "")
+            if d:
+                _exec_menu_command(["config", "--data-dir", d])
+        elif key == "notes":
+            _menu_notes(cfg)
+        elif key == "extra":
+            _menu_extra_sources(cfg)
+        elif key == "notify":
+            _menu_notifications(cfg)
 
 
 class _NS:
@@ -2303,7 +2481,8 @@ NS_FOR_REPL = _NS()
 
 
 def run_repl():
-    log("进入 insight 交互模式（输入 q 或 0 退出）。")
+    log("进入 insight 交互模式（单键直选，按 0 或 q 退出）。")
+    time.sleep(0.8)
     while True:
         try:
             cfg = load_config(NS_FOR_REPL)
@@ -2312,81 +2491,51 @@ def run_repl():
             return 1
         aicfg = cfg.get("ai") or {}
         au = aicfg.get("auto_upload", True)
-        log("\n===============================")
-        log("insight · 多源洞察")
-        log("模型：%s ｜ 自动上传：%s ｜ 笔记：%s ｜ 滴答：%s ｜ 对话：%s" % (
-            aicfg.get("provider"), "开" if au else "关",
-            "开" if cfg.get("include_notes", True) else "关",
-            "开" if cfg.get("include_dida", True) else "关",
-            "开" if cfg.get("include_chats", True) else "关"))
-        log("收藏源：%s" % cfg["data_dir"])
-        log("===============================")
+        header = "\n".join([
+            "insight · 多源洞察（v%s）" % __version__,
+            "模型：%s ｜ 自动上传：%s ｜ 笔记：%s ｜ 滴答：%s ｜ 对话：%s" % (
+                aicfg.get("provider"), "开" if au else "关",
+                "开" if cfg.get("include_notes", True) else "关",
+                "开" if cfg.get("include_dida", True) else "关",
+                "开" if cfg.get("include_chats", True) else "关"),
+            "收藏源：%s" % cfg["data_dir"],
+        ])
+
+        def _au_note(base=""):
+            return " · ".join(x for x in (base, "生成后自动同步知识库" if au else "") if x)
+
         menu = [
-            ("1", "今日洞察", "", ["--daily", "--date", "today"]),
-            ("2", "昨日洞察", "", ["--daily", "--prev"]),
-            ("3", "本周洞察", "本周一至今天所在周", ["--weekly", "--date", "today"]),
-            ("4", "上周洞察", "上一个完整周（周一至周日）", ["--weekly", "--prev"]),
-            ("5", "本月洞察", "本月截至今天", ["--monthly", "--date", "today"]),
-            ("6", "上月洞察", "上一个完整自然月", ["--monthly", "--prev"]),
-            ("7", "指定日期 / 周 / 月 / 年生成", "", None),
-            ("8", "离线本地规则版", "本月数据，免费秒出，仅本地不上传", ["--monthly", "--date", "today", "--local"]),
-            ("9", "只上传本地已生成的洞察", "--upload-only", ["--upload-only"]),
-            ("a", "查看数据源与同步状态", "status", "status"),
-            ("b", "模型通道与同步配置", "", "config"),
-            ("0", "退出", "", None),
+            ("1", "今日洞察", _au_note(), ["--daily", "--date", "today"]),
+            ("2", "昨日洞察", _au_note(), ["--daily", "--prev"]),
+            ("3", "本周洞察", _au_note("本周一至今天所在周"), ["--weekly", "--date", "today"]),
+            ("4", "上周洞察", _au_note("上一个完整周（周一至周日）"), ["--weekly", "--prev"]),
+            ("5", "本月洞察", _au_note("本月截至今天"), ["--monthly", "--date", "today"]),
+            ("6", "上月洞察", _au_note("上一个完整自然月"), ["--monthly", "--prev"]),
+            ("7", "指定周期", "按指定日 / 周 / 月 / 年生成洞察", None),
+            ("8", "离线版", "本月数据，免费秒出，仅本地不上传", ["--monthly", "--date", "today", "--local"]),
+            ("9", "只上传", "只上传本地已生成的洞察到知识库（--upload-only）", ["--upload-only"]),
+            ("a", "状态 status", "查看数据源条数、覆盖日期与同步概况", "status"),
+            ("b", "配置 config", "模型通道、自动上传、数据源与系统通知配置", "config"),
+            ("exit", "退出", "退出交互模式（也可按 0 / q / Esc）", None),
         ]
-        rows = []
-        for num, label, note, spec in menu:
-            sync_note = ""
-            if isinstance(spec, list) and au and not any(x in spec for x in ("--local", "--upload-only", "--dry-run")):
-                sync_note = "生成后自动同步知识库"
-            full_note = " · ".join(x for x in (note, sync_note) if x)
-            left = "  %s. %s" % (num, label)
-            rows.append((left, full_note, spec, num))
-        # 按显示宽度（中文/全角按 2 列计）对齐右列注释，保证所有注释在同一列起始
-        note_col = max(_display_width(left) for left, _, _, _ in rows) + 4
-        for left, full_note, spec, num in rows:
-            line = left + (" " * (note_col - _display_width(left)) + full_note if full_note else "")
-            log(line)
-            if isinstance(spec, list):
-                _log_menu_cmd("insight run " + " ".join(shlex.quote(a) for a in spec))
-            elif spec == "status":
-                _log_menu_cmd("insight status")
-            elif spec == "config":
-                _log_menu_cmd("insight config")
-            elif num == "7":
-                _log_menu_cmd("insight run --daily|--weekly|--monthly|--yearly <日期或周期>")
-        c = _ask("\n请选择 [1-9/a-b，0 退出]: ", "0")
-        if c is None:
+        items = [(k, lb, ds) for k, lb, ds, _spec in menu]
+        idx = _select_menu("主菜单 · 请选择要执行的操作", items, subtitle=header)
+        if idx is None or menu[idx][0] == "exit":
             log("再见。")
             return 0
-        c = c.strip().lower()
-        if c in ("0", "exit"):
-            log("再见。")
-            return 0
-        chosen = next((m for m in menu if m[0] == c), None)
-        if not chosen:
-            log("无效选项：%s" % c)
-            continue
-        spec = chosen[3]
-        if chosen[0] == "7":
+
+        spec = menu[idx][3]
+        if menu[idx][0] == "7":
             spec = _ask_custom_period_args()
             if not spec:
                 continue
         if spec == "status":
-            main(["status"])
+            _exec_menu_command(["status"])
             continue
         if spec == "config":
             _menu_config(cfg)
             continue
-        if spec == "import-chats":
-            paths = _ask("输入豆包对话 JSON 文件或目录路径（多个用空格分隔）：")
-            if paths:
-                main(["import-chats"] + paths.split())
-            continue
-        argv = list(spec)
-        log("\n$ insight %s" % " ".join(shlex.quote(a) for a in argv))
-        main(argv)
+        _exec_menu_command(spec)
 
 
 # ==========================================================================
@@ -2561,6 +2710,7 @@ def build_parser():
     s.set_defaults(func=cmd_status)
 
     sub.add_parser("repl", help="进入交互式菜单").set_defaults(func=lambda _a: run_repl())
+    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
     return parser
 
 
@@ -2571,7 +2721,7 @@ def main(argv=None):
             return run_repl()
         build_parser().print_help()
         return 0
-    known_cmds = {"run", "generate", "g", "config", "doctor", "status", "sources", "info", "repl", "import-chats", "-h", "--help"}
+    known_cmds = {"run", "generate", "g", "config", "doctor", "status", "sources", "info", "repl", "import-chats", "-h", "--help", "--version"}
     if argv[0] not in known_cmds:
         # 支持直接 insight --daily ... 或 help
         if argv[0] == "insight":
