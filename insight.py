@@ -2101,14 +2101,27 @@ def _ask_custom_period_args():
         return None
 
 
+def _log_menu_cmd(cmd_text):
+    """在菜单选项下方打印对应的命令行（灰色缩进，方便照抄到终端直接执行）。"""
+    if not cmd_text:
+        return
+    if sys.stdout.isatty():
+        log("\x1b[2m        $ %s\x1b[0m" % cmd_text)
+    else:
+        log("        $ %s" % cmd_text)
+
+
 def _menu_notes(cfg):
     while True:
         log("\n【语雀小记（笔记）数据源】")
         log("  当前：纳入笔记=%s，时间字段=%s，库路径=%s" % (
             cfg.get("include_notes", True), cfg.get("notes_time_field") or "created_at", resolve_notes_db(cfg)))
         log("  1. 开关「纳入笔记」（include_notes）")
+        _log_menu_cmd("insight config --include-notes true|false")
         log("  2. 切换归入周期的时间字段（created_at 创建时间 / updated_at 更新时间）")
+        _log_menu_cmd("insight config --notes-time-field created_at|updated_at")
         log("  3. 修改 notea.db 数据库路径（留空则自动定位 ~/.notea/data/notea.db）")
+        _log_menu_cmd("insight config --notes-db <数据库文件路径>")
         log("  0. 返回配置菜单")
         c = _ask("请选择 [0-3]: ", "0")
         if c is None or c == "0":
@@ -2139,12 +2152,19 @@ def _menu_extra_sources(cfg):
             cfg.get("include_dida", True), cfg.get("dida_time_mode") or "completed_or_created",
             cfg.get("include_chats", True), cfg.get("include_doubao", True), cfg.get("include_workbuddy", True)))
         log("  1. 开关滴答清单（include_dida）")
+        _log_menu_cmd("insight config --include-dida true|false")
         log("  2. 切换滴答时间口径（completed_or_created 完成优先/创建兜底 ｜ completed 仅完成 ｜ created 仅创建 ｜ due 按到期日）")
+        _log_menu_cmd("insight config --dida-time-mode completed_or_created|completed|created|due")
         log("  3. 开关全部 AI 对话记录（include_chats：豆包 + WorkBuddy）")
+        _log_menu_cmd("insight config --include-chats true|false")
         log("  4. 单独开关豆包对话（include_doubao）")
+        _log_menu_cmd("insight config --include-doubao true|false")
         log("  5. 单独开关 WorkBuddy 对话（include_workbuddy）")
+        _log_menu_cmd("insight config --include-workbuddy true|false")
         log("  6. 导入豆包对话 JSON 到本地快照目录（import-chats）")
+        _log_menu_cmd("insight import-chats <JSON文件路径...>")
         log("  7. 切换滴答读取方式 dida_source（cli 默认dida-cli优先 / mcp 官方MCP优先 / auto 自动 / local 本地库）")
+        _log_menu_cmd("insight config --dida-source cli|mcp|auto|local")
         log("  0. 返回配置菜单")
         c = _ask("请选择 [0-7]: ", "0")
         if c is None or c == "0":
@@ -2183,8 +2203,11 @@ def _menu_notifications(cfg):
         log("  当前：完成后通知=%s ｜ 提示音=%s" % (
             "开启" if cfg.get("notify_on_complete", True) else "关闭", cfg.get("notify_sound") or "（静音）"))
         log("  1. 开关任务完成后的系统通知（notify_on_complete）")
+        _log_menu_cmd("insight config --notify true|false")
         log("  2. 修改提示音（Glass / Ping / Submarine 等，留空输入 none 表示静音）")
+        _log_menu_cmd('insight config --notify-sound "Glass"（传 "" 静音）')
         log("  3. 立即发送一条测试通知")
+        _log_menu_cmd("insight config --test-notify")
         log("  0. 返回配置菜单")
         c = _ask("请选择 [0-3]: ", "0")
         if c is None or c == "0":
@@ -2211,13 +2234,21 @@ def _menu_config(cfg):
     while True:
         log("\n【模型与同步配置】")
         log("  1. 切换模型通道（codex-cli / codebuddy-cli / auto 等）")
+        _log_menu_cmd("insight config --ai-provider <通道>")
         log("  2. 开关「生成后自动上传知识库」（ai.auto_upload）")
+        _log_menu_cmd("insight config --auto-upload true|false")
         log("  3. 检查 AI 模型通道状态（doctor）")
+        _log_menu_cmd("insight doctor")
         log("  4. 检查语雀知识库连通性")
+        _log_menu_cmd("insight config --check")
         log("  5. 修改默认收藏数据源目录（data_dir）")
+        _log_menu_cmd("insight config --data-dir <目录>")
         log("  6. 设置语雀小记（笔记）数据源（开关 / 时间字段 / 库路径）")
+        _log_menu_cmd("insight config --include-notes ...（进入子菜单）")
         log("  7. 设置滴答清单与 AI 对话数据源（开关 / 时间口径 / 导入豆包 JSON）")
+        _log_menu_cmd("insight config --include-dida ...（进入子菜单）")
         log("  8. 设置任务完成后的系统通知（开关 / 提示音 / 测试通知）")
+        _log_menu_cmd("insight config --notify ...（进入子菜单）")
         log("  0. 返回主菜单")
         c = _ask("请选择 [0-8]: ", "0")
         if c is None or c == "0":
@@ -2305,6 +2336,16 @@ def run_repl():
             if isinstance(spec, list) and au and not any(x in spec for x in ("--local", "--upload-only", "--dry-run")):
                 extra = "（生成后自动同步知识库）"
             log("  %s. %s%s" % (num, label, extra))
+            if isinstance(spec, list):
+                _log_menu_cmd("insight run " + " ".join(shlex.quote(a) for a in spec))
+            elif spec == "status":
+                _log_menu_cmd("insight status")
+            elif spec == "config":
+                _log_menu_cmd("insight config")
+            elif spec == "import-chats":
+                _log_menu_cmd("insight import-chats <JSON路径>")
+            elif num == "7":
+                _log_menu_cmd("insight run --daily|--weekly|--monthly|--yearly <日期或周期>")
         c = _ask("\n请选择 [1-9/a-d，0 退出]: ", "0")
         if c is None:
             log("再见。")
