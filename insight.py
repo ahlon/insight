@@ -2294,19 +2294,23 @@ def run_repl():
             ("7", "指定日期 / 周 / 月 / 年生成", None),
             ("8", "离线本地规则版（本月，免费秒出，仅本地不上传）", ["--monthly", "--date", "today", "--local"]),
             ("9", "只上传本地已生成的洞察（--upload-only）", ["--upload-only"]),
-            ("10", "预检本期与上传计划（--dry-run，不调模型、不写线上）", ["--monthly", "--date", "today", "--dry-run"]),
-            ("11", "查看数据源与同步状态（status）", "status"),
-            ("12", "模型通道与同步配置", "config"),
-            ("13", "导入豆包对话 JSON 到本地快照（import-chats）", "import-chats"),
+            ("a", "预检本期与上传计划（--dry-run，不调模型、不写线上）", ["--monthly", "--date", "today", "--dry-run"]),
+            ("b", "查看数据源与同步状态（status）", "status"),
+            ("c", "模型通道与同步配置", "config"),
+            ("d", "导入豆包对话 JSON 到本地快照（import-chats）", "import-chats"),
             ("0", "退出", None),
         ]
         for num, label, spec in menu:
             extra = ""
             if isinstance(spec, list) and au and not any(x in spec for x in ("--local", "--upload-only", "--dry-run")):
                 extra = "（生成后自动同步知识库）"
-            log("  %2s. %s%s" % (num, label, extra))
-        c = _ask("\n请选择 [0-13]: ", "0")
-        if c is None or c in ("0", "exit"):
+            log("  %s. %s%s" % (num, label, extra))
+        c = _ask("\n请选择 [1-9/a-d，0 退出]: ", "0")
+        if c is None:
+            log("再见。")
+            return 0
+        c = c.strip().lower()
+        if c in ("0", "exit"):
             log("再见。")
             return 0
         chosen = next((m for m in menu if m[0] == c), None)

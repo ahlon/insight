@@ -263,7 +263,7 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 
 ## 交互式菜单
 
-在终端直接运行 `insight`（或 `insight repl`）即可进入数字菜单：
+在终端直接运行 `insight`（或 `insight repl`）即可进入交互菜单。所有选项均为**一键输入**：`1`–`9` 之后用 `a`/`b`/`c`/`d`（大小写均可），`0` 退出（输入 `q` 也可退出）：
 
 ```
 1. 本月洞察（本月截至今天）
@@ -275,10 +275,10 @@ AI 分析结果按粒度与内容指纹缓存在 `<输出目录>/cache/` 下。�
 7. 指定日期 / 周 / 月 / 年生成
 8. 离线本地规则版（本月，免费秒出，仅本地不上传）
 9. 只上传本地已生成的洞察（--upload-only）
-10. 预检本期与上传计划（--dry-run，不调模型、不写线上）
-11. 查看数据源与同步状态（status）
-12. 模型通道与同步配置（子菜单 8 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置（含 dida_source 读取方式切换）、系统通知设置）
-13. 导入豆包对话 JSON 到本地快照目录
+a. 预检本期与上传计划（--dry-run，不调模型、不写线上）
+b. 查看数据源与同步状态（status）
+c. 模型通道与同步配置（子菜单 8 项：切换 provider、开关 auto_upload、doctor、语雀连通性检查、修改 data_dir、笔记数据源设置、滴答与 AI 对话数据源设置（含 dida_source 读取方式切换）、系统通知设置）
+d. 导入豆包对话 JSON 到本地快照目录
 0. 退出
 ```
 
@@ -313,7 +313,7 @@ insight --daily --provider codebuddy-cli
 insight config --ai-provider codex-cli
 insight config --ai-provider codebuddy
 
-# 3. 交互菜单：insight → 12（模型通道与同步配置）→ 1
+# 3. 交互菜单：insight → c（模型通道与同步配置）→ 1
 ```
 
 API Key 可写入项目目录 `.env`（参见 `.env.example`）或导出为环境变量；也可以在 `config.json` 的 `ai.api_key_env` 指定自定义环境变量名。`_read_dotenv` 只读取 `<workdir>/.env`，不会污染全局环境变量。
@@ -338,7 +338,7 @@ insight --daily --date today --no-notify        # 单次不发送通知（--noti
 insight --daily --date today --open             # 完成后除了发通知，再自动打开浏览器
 ```
 
-也可以在裸敲 `insight` 的交互菜单里进入 **「12. 模型与同步配置」→「8. 设置任务完成后的系统通知」** 进行开关、修改提示音与测试通知。后台定时任务（cron / launchd）跑完时也会尝试发通知；通知发送失败不会影响报告本身的生成与保存。
+也可以在裸敲 `insight` 的交互菜单里进入 **「c. 模型通道与同步配置」→「8. 设置任务完成后的系统通知」** 进行开关、修改提示音与测试通知。后台定时任务（cron / launchd）跑完时也会尝试发通知；通知发送失败不会影响报告本身的生成与保存。
 
 > **macOS 通知权限提示**：第一次收到通知后，系统可能会在「系统设置 → 通知」里为 `terminal-notifier`（或 `Script Editor`）创建一项设置。如果终端提示已发送但你没看到横幅，请检查：
 > 1. 「系统设置 → 通知」中对应应用的通知样式设为「横幅」或「提醒」，并勾选「播放声音」；
